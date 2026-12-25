@@ -37,6 +37,7 @@ export const AuthProjectsModal: React.FC<AuthProjectsModalProps> = ({
     setLoading(true);
     setFeedback(null);
     try {
+      const redirectUrl = 'https://forja-studio-omega.vercel.app/';
       if (mode === 'login') {
         const { error } = await supabase.auth.signInWithPassword({ email, password });
         if (error) throw error;
@@ -44,14 +45,20 @@ export const AuthProjectsModal: React.FC<AuthProjectsModalProps> = ({
         setFeedback({ text: 'Login realizado com sucesso.', kind: 'ok' });
         setToast('Conectado à nuvem Supabase.', 'success');
       } else if (mode === 'signup') {
-        const { error } = await supabase.auth.signUp({ email, password });
+        const { error } = await supabase.auth.signUp({
+          email,
+          password,
+          options: { emailRedirectTo: redirectUrl },
+        });
         if (error) throw error;
         setFeedback({
           text: 'Conta criada! Verifique seu e-mail para confirmar o cadastro.',
           kind: 'ok',
         });
       } else {
-        const { error } = await supabase.auth.resetPasswordForEmail(email);
+        const { error } = await supabase.auth.resetPasswordForEmail(email, {
+          redirectTo: redirectUrl,
+        });
         if (error) throw error;
         setFeedback({
           text: 'Link de recuperação enviado para seu e-mail.',

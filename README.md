@@ -38,7 +38,10 @@ Aplicação web de produção musical inspirada no FL Studio, com motor de áudi
    - Tabelas `profiles`, `projects` e `audio_assets`.
    - Políticas **RLS** garantindo acesso somente aos dados do próprio usuário (`auth.uid() = user_id`).
    - Bucket privado `studio-audio` com isolamento por pasta `${user_id}/...`.
-4. Copie a URL do projeto, a chave pública (`publishable` / `anon`) e a chave `service_role` para as variáveis de ambiente.
+4. Em **Authentication → URL Configuration**, defina:
+   - **Site URL:** `https://forja-studio-omega.vercel.app/`
+   - **Redirect URLs:** `https://forja-studio-omega.vercel.app/**`
+5. Copie a URL do projeto, a chave pública (`publishable` / `anon`) e a chave `service_role` para as variáveis de ambiente.
 
 ## Variáveis de Ambiente
 
@@ -46,7 +49,7 @@ Veja `.env.example`:
 
 ```env
 GEMINI_API_KEY="sua-chave-gemini"
-APP_URL="https://seu-dominio.vercel.app"
+APP_URL="https://forja-studio-omega.vercel.app"
 VITE_SUPABASE_URL="https://seu-projeto.supabase.co"
 VITE_SUPABASE_PUBLISHABLE_KEY="sua-chave-publica"
 NEXT_PUBLIC_SUPABASE_URL="https://seu-projeto.supabase.co"
