@@ -419,5 +419,224 @@ export function createApiApp(): Express {
     }
   });
 
+  // AI Agent Multi-turn Chat -> natural Portuguese reply + optional structured DAW action
+  app.post('/api/ai/agent-chat', aiRateLimiter, async (req: Request, res: Response) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY não configurada no servidor.',
+      });
+      return;
+    }
+
+    const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const messages: Array<{ role: 'user' | 'assistant'; content: string }> = rawMessages
+      .slice(-20)
+      .map((m: unknown) => {
+        if (!m || typeof m !== 'object') return null;
+        const item = m as Record<string, unknown>;
+        const role = item.role === 'user' || item.role === 'assistant' ? item.role : null;
+        const content = typeof item.content === 'string' ? item.content.trim().slice(0, 1200) : '';
+        if (!role || !content) return null;
+        return { role, content };
+      })
+      .filter(
+        (m: { role: 'user' | 'assistant'; content: string } | null): m is { role: 'user' | 'assistant'; content: string } =>
+          m !== null
+      );
+
+    if (messages.length === 0 || messages[messages.length - 1].role !== 'user') {
+      res.status(400).json({ error: 'Envie uma mensagem válida para o AI Agent.' });
+      return;
+    }
+
+    const ctx = (req.body?.projectContext && typeof req.body.projectContext === 'object'
+      ? req.body.projectContext
+      : {}) as Record<string, unknown>;
+    const projectTitle = String(ctx.title || 'Projeto Atual').slice(0, 60);
+    const bpm = Math.round(clampNum(ctx.bpm, 40, 240, 120));
+    const swing = clampNum(ctx.swing, 0, 0.65, 0);
+    const activePatternName = String(ctx.activePatternName || 'Pattern 1').slice(0, 60);
+    const lengthSteps = [16, 32, 64].includes(Number(ctx.lengthSteps)) ? Number(ctx.lengthSteps) : 16;
+    const selectedChannelName = String(ctx.selectedChannelName || 'Synth').slice(0, 40);
+    const selectedChannelKind = String(ctx.selectedChannelKind || 'synth_pad').slice(0, 30);
+    const channelsList = Array.isArray(ctx.channels)
+      ? ctx.channels.slice(0, 16).map((c) => String(c).slice(0, 32)).join(', ')
+      : '';
+    const playlistClipCount = Math.round(clampNum(ctx.playlistClipCount, 0, 500, 0));
+
+    const allowedKinds = new Set([
+      'drum_kick',
+      'drum_snare',
+      'drum_hihat',
+      'drum_clap',
+      'synth_bass',
+      'synth_lead',
+      'synth_pad',
+    ]);
+
+    const systemInstruction = [
+      'Você é o AI Agent do Forja Studio, um assistente especialista em produção musical, beatmaking, teoria musical, mixagem e masterização.',
+      'Responda sempre em português do Brasil, de forma direta, criativa e prática (curta e fácil de ler no painel lateral do DAW).',
+      'Você conhece o estado atual do projeto aberto e pode sugerir UMA ação aplicável no projeto quando fizer sentido ou quando o usuário pedir:',
+      '- actionType="set_bpm" com bpm (40 a 240)',
+      '- actionType="set_swing" com swing (0 a 0.65)',
+      '- actionType="add_channel" com channelName e channelKind (drum_kick, drum_snare, drum_hihat, drum_clap, synth_bass, synth_lead, synth_pad)',
+      '- actionType="compose_notes" com summary e notes[] (midi 24..96, startStep 0..lengthSteps-0.25, durationSteps 0.25..lengthSteps, velocity 0.1..1)',
+      '- actionType="none" quando for apenas conversa, dúvida ou dica sem alteração direta no projeto.',
+      'Nunca invente que já aplicou a ação; diga que o usuário pode clicar no botão para aplicar.',
+      'Retorne apenas JSON válido seguindo o schema.',
+    ].join(' ');
+
+    const contextBlock = [
+      `[Contexto do Projeto]`,
+      `Título: ${projectTitle}`,
+      `BPM: ${bpm} | Swing: ${Math.round((swing / 0.65) * 100)}%`,
+      `Pattern ativo: ${activePatternName} (${lengthSteps} steps)`,
+      `Canal selecionado: ${selectedChannelName} (${selectedChannelKind})`,
+      channelsList ? `Canais existentes: ${channelsList}` : '',
+      `Clipes na Playlist: ${playlistClipCount}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const transcript = messages
+      .map((m) => `${m.role === 'user' ? 'Usuário' : 'AI Agent'}: ${m.content}`)
+      .join('\n\n');
+
+    const inputPrompt = `${contextBlock}\n\n[Histórico da Conversa]\n${transcript}\n\nResponda à última mensagem do Usuário.`;
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: inputPrompt,
+        system_instruction: systemInstruction,
+        generation_config: { thinking_level: 'low' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              reply: {
+                type: 'string',
+                description: 'Resposta clara e objetiva em português do Brasil.',
+              },
+              actionType: {
+                type: 'string',
+                enum: ['none', 'set_bpm', 'set_swing', 'add_channel', 'compose_notes'],
+              },
+              actionLabel: {
+                type: 'string',
+                description: 'Texto curto para o botão de aplicar a ação (ex: Ajustar BPM para 140).',
+              },
+              bpm: { type: 'number' },
+              swing: { type: 'number' },
+              channelName: { type: 'string' },
+              channelKind: {
+                type: 'string',
+                enum: [
+                  'drum_kick',
+                  'drum_snare',
+                  'drum_hihat',
+                  'drum_clap',
+                  'synth_bass',
+                  'synth_lead',
+                  'synth_pad',
+                ],
+              },
+              summary: { type: 'string' },
+              notes: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    midi: { type: 'integer' },
+                    startStep: { type: 'number' },
+                    durationSteps: { type: 'number' },
+                    velocity: { type: 'number' },
+                  },
+                  required: ['midi', 'startStep', 'durationSteps', 'velocity'],
+                },
+              },
+            },
+            required: ['reply', 'actionType'],
+          },
+        },
+      });
+
+      const rawText = interaction.output_text?.trim() || '{}';
+      const parsed = JSON.parse(rawText) as {
+        reply?: string;
+        actionType?: string;
+        actionLabel?: string;
+        bpm?: number;
+        swing?: number;
+        channelName?: string;
+        channelKind?: string;
+        summary?: string;
+        notes?: Array<{ midi: number; startStep: number; durationSteps: number; velocity: number }>;
+      };
+
+      const reply = String(parsed.reply || '').trim().slice(0, 3500);
+      if (!reply) {
+        res.status(502).json({ error: 'O AI Agent não retornou uma resposta válida. Tente novamente.' });
+        return;
+      }
+
+      let action: Record<string, unknown> | undefined;
+      if (parsed.actionType === 'set_bpm' && Number.isFinite(Number(parsed.bpm))) {
+        const nextBpm = Math.round(clampNum(parsed.bpm, 40, 240, bpm));
+        action = {
+          type: 'set_bpm',
+          bpm: nextBpm,
+          label: String(parsed.actionLabel || `Ajustar BPM para ${nextBpm}`).slice(0, 80),
+        };
+      } else if (parsed.actionType === 'set_swing' && Number.isFinite(Number(parsed.swing))) {
+        const nextSwing = Number(clampNum(parsed.swing, 0, 0.65, swing).toFixed(2));
+        const pct = Math.round((nextSwing / 0.65) * 100);
+        action = {
+          type: 'set_swing',
+          swing: nextSwing,
+          label: String(parsed.actionLabel || `Ajustar Swing para ${pct}%`).slice(0, 80),
+        };
+      } else if (parsed.actionType === 'add_channel' && parsed.channelName) {
+        const kind = parsed.channelKind && allowedKinds.has(parsed.channelKind)
+          ? parsed.channelKind
+          : 'synth_lead';
+        const name = String(parsed.channelName).trim().slice(0, 32) || 'Novo Canal';
+        action = {
+          type: 'add_channel',
+          name,
+          kind,
+          label: String(parsed.actionLabel || `Adicionar canal "${name}"`).slice(0, 80),
+        };
+      } else if (parsed.actionType === 'compose_notes' && Array.isArray(parsed.notes)) {
+        const notes = parsed.notes.slice(0, 96).map((n) => ({
+          midi: Math.round(clampNum(n.midi, 24, 96, 60)),
+          startStep: Number(clampNum(n.startStep, 0, Math.max(0, lengthSteps - 0.25), 0).toFixed(2)),
+          durationSteps: Number(clampNum(n.durationSteps, 0.25, lengthSteps, 1).toFixed(2)),
+          velocity: Number(clampNum(n.velocity, 0.1, 1, 0.8).toFixed(2)),
+        }));
+        if (notes.length > 0) {
+          action = {
+            type: 'compose_notes',
+            summary: String(parsed.summary || `${notes.length} notas para ${selectedChannelName}`).slice(0, 120),
+            notes,
+            label: String(parsed.actionLabel || `Inserir ${notes.length} notas em ${selectedChannelName}`).slice(0, 80),
+          };
+        }
+      }
+
+      res.json({
+        reply,
+        ...(action ? { action } : {}),
+      });
+    } catch (err) {
+      const mapped = extractGeminiError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
   return app;
 }

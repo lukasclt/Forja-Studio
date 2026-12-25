@@ -401,7 +401,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           className="flex h-8 items-center gap-1.5 rounded bg-amber-500 px-2.5 text-xs font-semibold text-[#111315] hover:bg-amber-400 transition-colors whitespace-nowrap shrink-0"
         >
           <Sparkles className="h-3.5 w-3.5" />
-          <span>IA Studio</span>
+          <span>AI Agent</span>
         </button>
 
         <button

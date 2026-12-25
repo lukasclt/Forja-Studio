@@ -333,7 +333,7 @@ export default function App() {
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-8 right-4 z-50 rounded border px-3.5 py-2 text-xs font-medium shadow-xl transition-opacity ${
+          className={`fixed bottom-8 left-4 z-[60] rounded border px-3.5 py-2 text-xs font-medium shadow-xl transition-opacity ${
             toast.kind === 'error'
               ? 'border-red-500/50 bg-[#2a1618] text-red-200'
               : toast.kind === 'success'

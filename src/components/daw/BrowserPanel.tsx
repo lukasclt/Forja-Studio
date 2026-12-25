@@ -445,7 +445,7 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ engineRef }) => {
           {openFolders.gemini_ai && (
             <div className="mt-0.5 space-y-0.5 pl-2">
               {grouped.gemini_ai.length === 0 ? (
-                <p className="px-2 py-1 text-[11px] text-[#646f80]">Use o botão IA Studio para gerar loops.</p>
+                <p className="px-2 py-1 text-[11px] text-[#646f80]">Use o botão AI Agent para gerar loops.</p>
               ) : (
                 grouped.gemini_ai.map(renderAssetRow)
               )}

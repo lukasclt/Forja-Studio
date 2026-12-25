@@ -72,7 +72,7 @@ O repositório já está configurado com `vercel.json`, `.vercelignore` e funç�
 4. Em **Settings → Environment Variables**, adicione as variáveis acima (`GEMINI_API_KEY` para **Compor Notas** / Lyria e, se for usar nuvem, as chaves do Supabase).
 5. Clique em **Deploy**. O frontend estático sai do `dist/` e todas as rotas `/api/*` rodam via função serverless em `api/index.ts` (com `maxDuration: 60` segundos).
 
-> **Dica:** Para geração de loops `.wav` gratuita e sem depender de API externa, o modo **Local (Gratuito)** no **IA Studio** funciona direto no navegador em qualquer deploy.
+> **Dica:** Para geração de loops `.wav` gratuita e sem depender de API externa, o modo **Local (Gratuito)** no **AI Agent** funciona direto no navegador em qualquer deploy.
 
 ## Desenvolvimento e Testes
 
