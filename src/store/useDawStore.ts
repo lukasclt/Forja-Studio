@@ -83,6 +83,7 @@ export interface DawStore extends DawUiState {
   selectChannel: (id: string) => void;
   toggleStep: (patternId: string, channelId: string, stepIndex: number, velocity?: number) => void;
   setStepVelocity: (patternId: string, channelId: string, stepIndex: number, velocity: number) => void;
+  setChannelSteps: (patternId: string, channelId: string, steps: number[]) => void;
   clearChannelSteps: (patternId: string, channelId: string) => void;
   updateChannel: (id: string, patch: Partial<Channel>) => void;
   addChannel: (opts: {
@@ -434,6 +435,22 @@ export const useDawStore = create<DawStore>()(
               const current = resizeSteps(p.steps[channelId], p.lengthSteps);
               current[stepIndex] = velocity <= 0 ? 0 : clamp(velocity, 0.05, 1);
               return { ...p, steps: { ...p.steps, [channelId]: current } };
+            }),
+          },
+          dirty: true,
+        })),
+
+      setChannelSteps: (patternId, channelId, steps) =>
+        set((s) => ({
+          project: {
+            ...s.project,
+            patterns: s.project.patterns.map((p) => {
+              if (p.id !== patternId) return p;
+              const next = resizeSteps(
+                steps.map((v) => clamp(Number(v) || 0, 0, 1)),
+                p.lengthSteps
+              );
+              return { ...p, steps: { ...p.steps, [channelId]: next } };
             }),
           },
           dirty: true,

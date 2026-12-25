@@ -1,20 +1,30 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AudioLines,
   Bot,
+  Brain,
   Check,
+  CheckCheck,
   ChevronDown,
   Download,
   Edit3,
   Eraser,
+  ExternalLink,
+  FileText,
+  Film,
+  Globe,
+  Image as ImageIcon,
   Loader2,
   MessageSquare,
   Music,
+  Paperclip,
   Piano,
   Plus,
   Send,
   Sparkles,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-react';
 import { useDawStore } from '../../store/useDawStore';
@@ -22,26 +32,139 @@ import type { StudioAudioEngine } from '../../audio/engine';
 import { getSupabaseClient } from '../../lib/supabase/client';
 import { generateLocalAudioLoop } from '../../audio/localLoopGenerator';
 import { makeId } from '../../utils/music';
-import type { AudioAsset } from '../../types/daw';
+import type { AudioAsset, Channel } from '../../types/daw';
 import {
   createAgentConversation,
   deriveConversationTitle,
+  isSafeHttpUrl,
   loadAgentSessionFromCookies,
+  sanitizeSources,
   saveAgentSessionToCookies,
   validateAgentAction,
+  validateAgentActions,
   type AgentAction,
+  type AgentAttachmentMeta,
   type AgentConversation,
   type AgentMessage,
   type AgentSessionData,
+  type AgentThinkingLevel,
 } from '../../utils/agentCookieStore';
 
 interface AiStudioDrawerProps {
   engineRef: React.MutableRefObject<StudioAudioEngine | null>;
 }
 
+interface PendingAttachment extends AgentAttachmentMeta {
+  id: string;
+  dataBase64?: string;
+  textContent?: string;
+  previewUrl?: string;
+}
+
+const MAX_ATTACHMENTS = 4;
+const MAX_BINARY_BYTES = 2_800_000; // ~2.8 MB binary keeps base64 safely under Vercel 4.5 MB request cap
+const MAX_TEXT_CHARS = 24_000;
+
+const TEXT_EXTENSIONS = new Set([
+  'txt', 'md', 'json', 'csv', 'tsv', 'xml', 'svg', 'html', 'htm', 'css',
+  'js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'py', 'rb', 'go', 'rs', 'java',
+  'c', 'cpp', 'h', 'sh', 'sql', 'yaml', 'yml', 'toml', 'ini', 'env', 'log',
+  'srt', 'lrc', 'forja',
+]);
+
+function classifyAttachment(file: File): AgentAttachmentMeta['kind'] {
+  const mime = (file.type || '').toLowerCase();
+  const ext = file.name.includes('.') ? file.name.split('.').pop()!.toLowerCase() : '';
+  if (mime.startsWith('image/')) return 'image';
+  if (mime.startsWith('audio/')) return 'audio';
+  if (mime.startsWith('video/')) return 'video';
+  if (mime === 'application/pdf' || ext === 'pdf') return 'pdf';
+  if (
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    mime === 'application/xml' ||
+    mime === 'image/svg+xml' ||
+    TEXT_EXTENSIONS.has(ext)
+  ) {
+    return 'text';
+  }
+  return 'file';
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Falha ao ler arquivo.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function findChannelByName(channels: Channel[], targetName?: string): Channel | undefined {
+  if (!targetName) return undefined;
+  const target = targetName.trim().toLowerCase();
+  if (!target) return undefined;
+  return (
+    channels.find((c) => c.name.toLowerCase() === target) ??
+    channels.find((c) => c.name.toLowerCase().includes(target) || target.includes(c.name.toLowerCase()))
+  );
+}
+
+// Pure React JSX formatter for **bold** and `code` (zero HTML injection / no dangerouslySetInnerHTML)
+function renderFormattedText(text: string): React.ReactNode {
+  const tokens = text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g);
+  return tokens.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold text-white">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="rounded bg-[#11151b] px-1 py-0.5 font-mono text-[11px] text-amber-200"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+const TOOL_LABELS: Record<string, string> = {
+  set_bpm: 'BPM',
+  set_swing: 'Swing',
+  add_channel: 'Novo canal',
+  set_step_pattern: 'Step Sequencer',
+  compose_notes: 'Piano Roll',
+  google_search: 'Busca Web',
+  url_context: 'Link Web',
+};
+
+const THINKING_OPTIONS: Array<{ value: AgentThinkingLevel; label: string }> = [
+  { value: 'minimal', label: 'Mínimo' },
+  { value: 'low', label: 'Baixo' },
+  { value: 'medium', label: 'Médio' },
+  { value: 'high', label: 'Alto' },
+];
+
 const CHAT_SUGGESTIONS = [
+  'Me dá um beat de trap brasileiro completo',
   'Dá 3 dicas rápidas para deixar o kick e o baixo 808 com mais peso',
-  'Ajusta o BPM para 140',
   'Adiciona um canal de Lead Saw/Square para a melodia',
   'Cria uma progressão curta no canal selecionado',
 ];
@@ -95,6 +218,7 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
   const activePatternId = useDawStore((s) => s.activePatternId);
   const selectedChannelId = useDawStore((s) => s.selectedChannelId);
   const replaceChannelNotes = useDawStore((s) => s.replaceChannelNotes);
+  const setChannelSteps = useDawStore((s) => s.setChannelSteps);
   const addChannel = useDawStore((s) => s.addChannel);
   const setBpm = useDawStore((s) => s.setBpm);
   const setSwing = useDawStore((s) => s.setSwing);
@@ -115,7 +239,15 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
   const [chatError, setChatError] = useState<string | null>(null);
   const [renamingConvId, setRenamingConvId] = useState<string | null>(null);
   const [convTitleDraft, setConvTitleDraft] = useState('');
+  const [thinkingLevel, setThinkingLevel] = useState<AgentThinkingLevel>('low');
+  const [useTools, setUseTools] = useState(true);
+  const [useWebSearch, setUseWebSearch] = useState(false);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [expandedThinkingIds, setExpandedThinkingIds] = useState<Record<string, boolean>>({});
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewUrlsRef = useRef<string[]>([]);
 
   // Compose & Audio generator state
   const [composePrompt, setComposePrompt] = useState('');
@@ -154,6 +286,15 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [aiDrawerOpen, tab, activeConversation?.messages.length, chatLoading]);
+
+  useEffect(() => {
+    return () => {
+      for (const url of previewUrlsRef.current) {
+        URL.revokeObjectURL(url);
+      }
+      previewUrlsRef.current = [];
+    };
+  }, []);
 
   if (!aiDrawerOpen) return null;
 
@@ -246,23 +387,214 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
     setToast('Mensagens limpas.', 'info');
   };
 
-  const handleApplyAgentAction = (convId: string, msgId: string, action: AgentAction) => {
+  const revokePreviewUrl = (url?: string) => {
+    if (!url) return;
+    URL.revokeObjectURL(url);
+    previewUrlsRef.current = previewUrlsRef.current.filter((u) => u !== url);
+  };
+
+  const clearPendingAttachments = () => {
+    setPendingAttachments((prev) => {
+      for (const item of prev) revokePreviewUrl(item.previewUrl);
+      return [];
+    });
+  };
+
+  const removePendingAttachment = (id: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target) revokePreviewUrl(target.previewUrl);
+      return prev.filter((p) => p.id !== id);
+    });
+  };
+
+  const readFilesIntoPending = async (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    const slotsLeft = MAX_ATTACHMENTS - pendingAttachments.length;
+    if (slotsLeft <= 0) {
+      setChatError(`Limite de ${MAX_ATTACHMENTS} arquivos por mensagem.`);
+      return;
+    }
+
+    const toProcess = incoming.slice(0, slotsLeft);
+    if (incoming.length > slotsLeft) {
+      setChatError(`Apenas os primeiros ${slotsLeft} arquivo(s) foram anexados (máx. ${MAX_ATTACHMENTS}).`);
+    } else {
+      setChatError(null);
+    }
+
+    const added: PendingAttachment[] = [];
+
+    for (const file of toProcess) {
+      const kind = classifyAttachment(file);
+      const mimeType = file.type || (kind === 'text' ? 'text/plain' : 'application/octet-stream');
+      const baseMeta: PendingAttachment = {
+        id: makeId('att'),
+        name: file.name.slice(0, 80) || 'arquivo',
+        mimeType: mimeType.slice(0, 80),
+        size: file.size,
+        kind,
+      };
+
+      try {
+        if (kind === 'text') {
+          const text = await file.text();
+          added.push({ ...baseMeta, textContent: text.slice(0, MAX_TEXT_CHARS) });
+        } else if (kind === 'image' || kind === 'audio' || kind === 'video' || kind === 'pdf') {
+          if (file.size > MAX_BINARY_BYTES) {
+            setChatError(`"${file.name}" excede o limite de 2,8 MB para envio inline.`);
+            continue;
+          }
+          const dataBase64 = await fileToBase64(file);
+          let previewUrl: string | undefined;
+          if (kind === 'image') {
+            previewUrl = URL.createObjectURL(file);
+            previewUrlsRef.current.push(previewUrl);
+          }
+          added.push({ ...baseMeta, dataBase64, previewUrl });
+        } else {
+          // Arbitrary binary format (e.g. .zip, .mid, .flp, .als): send metadata safely
+          added.push(baseMeta);
+        }
+      } catch {
+        setChatError(`Não foi possível ler o arquivo "${file.name}".`);
+      }
+    }
+
+    if (added.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...added].slice(0, MAX_ATTACHMENTS));
+    }
+  };
+
+  const renderAttachmentIcon = (kind: AgentAttachmentMeta['kind'], className = 'h-3 w-3') => {
+    if (kind === 'image') return <ImageIcon className={className} />;
+    if (kind === 'audio') return <AudioLines className={className} />;
+    if (kind === 'video') return <Film className={className} />;
+    if (kind === 'pdf' || kind === 'text') return <FileText className={className} />;
+    return <Paperclip className={className} />;
+  };
+
+  const getMessageActions = (msg: AgentMessage): AgentAction[] => {
+    if (msg.actions && msg.actions.length > 0) return msg.actions;
+    if (msg.action) return [msg.action];
+    return [];
+  };
+
+  const isActionApplied = (msg: AgentMessage, idx: number): boolean => {
+    if (msg.actions && msg.actions.length > 0) {
+      return Boolean(msg.appliedActionIndexes?.includes(idx));
+    }
+    return Boolean(msg.actionApplied);
+  };
+
+  const applySingleActionToDaw = (action: AgentAction): string => {
+    const state = useDawStore.getState();
+    const freshProject = state.project;
+    const freshPattern =
+      freshProject.patterns.find((p) => p.id === state.activePatternId) ?? freshProject.patterns[0];
+    const selectedCh =
+      freshProject.channels.find((c) => c.id === state.selectedChannelId) ?? freshProject.channels[0];
+
     if (action.type === 'set_bpm') {
       setBpm(action.bpm);
-      setToast(`BPM ajustado para ${action.bpm}.`, 'success');
-    } else if (action.type === 'set_swing') {
+      return `BPM → ${action.bpm}`;
+    }
+    if (action.type === 'set_swing') {
       setSwing(action.swing);
       const pct = Math.round((action.swing / 0.65) * 100);
-      setToast(`Swing ajustado para ${pct}%.`, 'success');
-    } else if (action.type === 'add_channel') {
-      addChannel({ name: action.name, kind: action.kind });
-      setActiveView('rack');
-      setToast(`Canal "${action.name}" adicionado ao Rack.`, 'success');
-    } else if (action.type === 'compose_notes') {
-      replaceChannelNotes(pattern.id, channel.id, action.notes);
-      setActiveView('pianoroll');
-      setToast(action.summary || `Notas inseridas em ${channel.name}.`, 'success');
+      return `Swing → ${pct}%`;
     }
+    if (action.type === 'add_channel') {
+      addChannel({ name: action.name, kind: action.kind });
+      return `Canal "${action.name}"`;
+    }
+    if (action.type === 'set_step_pattern') {
+      const target = findChannelByName(freshProject.channels, action.channelName);
+      if (target && freshPattern) {
+        setChannelSteps(freshPattern.id, target.id, action.steps);
+        return `Steps em ${target.name}`;
+      }
+      return `Canal "${action.channelName}" não encontrado`;
+    }
+    if (action.type === 'compose_notes') {
+      const target = findChannelByName(freshProject.channels, action.channelName) ?? selectedCh;
+      if (target && freshPattern) {
+        replaceChannelNotes(freshPattern.id, target.id, action.notes);
+        return `${action.notes.length} notas em ${target.name}`;
+      }
+    }
+    return action.label;
+  };
+
+  const handleApplyAgentAction = (
+    convId: string,
+    msgId: string,
+    action: AgentAction,
+    actionIndex: number,
+    isArrayMode: boolean
+  ) => {
+    const statusText = applySingleActionToDaw(action);
+    if (action.type === 'compose_notes') setActiveView('pianoroll');
+    if (action.type === 'add_channel' || action.type === 'set_step_pattern') setActiveView('rack');
+    setToast(statusText.includes('não encontrado') ? statusText : `Aplicado: ${statusText}`, statusText.includes('não encontrado') ? 'info' : 'success');
+
+    updateAgentSession((prev) => ({
+      ...prev,
+      conversations: prev.conversations.map((c) =>
+        c.id === convId
+          ? {
+              ...c,
+              updatedAt: new Date().toISOString(),
+              messages: c.messages.map((m) => {
+                if (m.id !== msgId) return m;
+                if (isArrayMode) {
+                  const prevApplied = m.appliedActionIndexes ?? [];
+                  const nextApplied = prevApplied.includes(actionIndex)
+                    ? prevApplied
+                    : [...prevApplied, actionIndex];
+                  return { ...m, appliedActionIndexes: nextApplied };
+                }
+                return { ...m, actionApplied: true };
+              }),
+            }
+          : c
+      ),
+    }));
+  };
+
+  const handleApplyAllActions = (convId: string, msg: AgentMessage) => {
+    const list = getMessageActions(msg);
+    if (list.length === 0) return;
+
+    const alreadyApplied = new Set(msg.appliedActionIndexes ?? []);
+    const appliedIndexes: number[] = [];
+    let hasRackChange = false;
+    let hasNotesOnly = false;
+    let appliedCount = 0;
+
+    // Apply add_channel first so subsequent step/note actions can target newly created channels
+    const ordered = list
+      .map((action, idx) => ({ action, idx }))
+      .sort((a, b) => (a.action.type === 'add_channel' ? -1 : b.action.type === 'add_channel' ? 1 : 0));
+
+    for (const { action, idx } of ordered) {
+      if (alreadyApplied.has(idx)) {
+        appliedIndexes.push(idx);
+        continue;
+      }
+      applySingleActionToDaw(action);
+      appliedIndexes.push(idx);
+      appliedCount += 1;
+      if (action.type === 'set_step_pattern' || action.type === 'add_channel') hasRackChange = true;
+      if (action.type === 'compose_notes') hasNotesOnly = true;
+    }
+
+    if (hasRackChange) setActiveView('rack');
+    else if (hasNotesOnly) setActiveView('pianoroll');
+
+    setToast(`${appliedCount} alteração(ões) aplicada(s) no projeto!`, 'success');
 
     updateAgentSession((prev) => ({
       ...prev,
@@ -272,7 +604,13 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
               ...c,
               updatedAt: new Date().toISOString(),
               messages: c.messages.map((m) =>
-                m.id === msgId ? { ...m, actionApplied: true } : m
+                m.id === msg.id
+                  ? {
+                      ...m,
+                      appliedActionIndexes: Array.from(new Set(appliedIndexes)),
+                      ...(m.action ? { actionApplied: true } : {}),
+                    }
+                  : m
               ),
             }
           : c
@@ -280,18 +618,32 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
     }));
   };
 
-  const sendChatMessage = async (textOverride?: string) => {
-    const content = (textOverride ?? chatInput).trim();
-    if (!content || chatLoading) return;
+  const toggleThinking = (msgId: string) => {
+    setExpandedThinkingIds((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
+  };
 
+  const sendChatMessage = async (textOverride?: string) => {
+    const rawText = (textOverride ?? chatInput).trim();
+    const currentAttachments = textOverride ? [] : pendingAttachments;
+    if ((!rawText && currentAttachments.length === 0) || chatLoading) return;
+
+    const content = rawText || 'Analise os arquivos anexados.';
     const convId = activeConversation.id;
     const isFirstUserMessage = activeConversation.messages.length === 0;
     const now = new Date().toISOString();
+    const attachmentMeta: AgentAttachmentMeta[] = currentAttachments.map((a) => ({
+      name: a.name,
+      mimeType: a.mimeType,
+      size: a.size,
+      kind: a.kind,
+    }));
+
     const userMsg: AgentMessage = {
       id: makeId('msg'),
       role: 'user',
       content: content.slice(0, 1200),
       createdAt: now,
+      ...(attachmentMeta.length > 0 ? { attachments: attachmentMeta } : {}),
     };
 
     const nextHistory = [...activeConversation.messages, userMsg];
@@ -312,12 +664,23 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
       ),
     }));
 
-    setChatInput('');
+    const payloadAttachments = currentAttachments.map((a) => ({
+      name: a.name,
+      mimeType: a.mimeType,
+      size: a.size,
+      ...(a.dataBase64 ? { dataBase64: a.dataBase64 } : {}),
+      ...(a.textContent ? { textContent: a.textContent } : {}),
+    }));
+
+    if (!textOverride) {
+      setChatInput('');
+      clearPendingAttachments();
+    }
     setChatError(null);
     setChatLoading(true);
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 45_000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 90_000);
 
     try {
       const authHeader = await getAuthHeader();
@@ -330,6 +693,10 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
             role: m.role,
             content: m.content,
           })),
+          attachments: payloadAttachments,
+          thinkingLevel,
+          useTools,
+          useWebSearch,
           projectContext: {
             title: project.title,
             bpm: project.bpm,
@@ -350,13 +717,29 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
       }
 
       const data = result.data;
-      const validatedAction = validateAgentAction(data.action);
+      const validatedActions = validateAgentActions(data.actions);
+      const validatedSingle = validateAgentAction(data.action);
+      const sources = sanitizeSources(data.sources);
+      const thinking = typeof data.thinking === 'string' && data.thinking.trim()
+        ? data.thinking.trim().slice(0, 1200)
+        : undefined;
+      const toolsUsed = Array.isArray(data.toolsUsed)
+        ? data.toolsUsed.slice(0, 12).map((t) => String(t).slice(0, 40))
+        : undefined;
+
       const replyMsg: AgentMessage = {
         id: makeId('msg'),
         role: 'assistant',
         content: String(data.reply || '').trim(),
         createdAt: new Date().toISOString(),
-        ...(validatedAction ? { action: validatedAction, actionApplied: false } : {}),
+        ...(thinking ? { thinking } : {}),
+        ...(toolsUsed && toolsUsed.length > 0 ? { toolsUsed } : {}),
+        ...(sources.length > 0 ? { sources } : {}),
+        ...(validatedActions.length > 0
+          ? { actions: validatedActions, appliedActionIndexes: [] }
+          : validatedSingle
+            ? { action: validatedSingle, actionApplied: false }
+            : {}),
       };
 
       updateAgentSession((prev) => ({
@@ -386,6 +769,14 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
   const handleChatSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     void sendChatMessage();
+  };
+
+  const handleTextareaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.files;
+    if (items && items.length > 0) {
+      e.preventDefault();
+      void readFilesIntoPending(items);
+    }
   };
 
   const handleCompose = async (e: React.FormEvent) => {
@@ -744,8 +1135,81 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
               )}
             </div>
 
-            {/* Messages Area */}
-            <div className="flex-1 space-y-3 overflow-y-auto p-4">
+            {/* Capabilities Bar: Tools, Web Search & Thinking Level */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#252b34] bg-[#12161b] px-3 py-1.5 text-[11px]">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setUseTools((v) => !v)}
+                  aria-pressed={useTools}
+                  title="Permitir que o AI Agent use ferramentas do estúdio (BPM, Swing, Canais, Steps, Notas)"
+                  className={`flex items-center gap-1 rounded border px-2 py-0.5 font-medium transition-colors ${
+                    useTools
+                      ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                      : 'border-[#2b323d] bg-[#181c22] text-[#7c8798] hover:text-white'
+                  }`}
+                >
+                  <Wrench className="h-3 w-3" />
+                  <span>Tools</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUseWebSearch((v) => !v)}
+                  aria-pressed={useWebSearch}
+                  title="Ativar busca na web e leitura de links públicos"
+                  className={`flex items-center gap-1 rounded border px-2 py-0.5 font-medium transition-colors ${
+                    useWebSearch
+                      ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                      : 'border-[#2b323d] bg-[#181c22] text-[#7c8798] hover:text-white'
+                  }`}
+                >
+                  <Globe className="h-3 w-3" />
+                  <span>Web</span>
+                </button>
+              </div>
+              <label className="flex items-center gap-1.5 text-[#8e98a8]">
+                <Brain className="h-3 w-3 text-violet-400" />
+                <span>Thinking</span>
+                <select
+                  aria-label="Nível de raciocínio (Thinking)"
+                  value={thinkingLevel}
+                  onChange={(e) => setThinkingLevel(e.target.value as AgentThinkingLevel)}
+                  className="rounded border border-[#2b323d] bg-[#181c22] px-1.5 py-0.5 text-[11px] font-medium text-[#e1e6ed] outline-none focus:border-amber-500"
+                >
+                  {THINKING_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {/* Messages Area (supports drag-and-drop of any file format) */}
+            <div
+              className="relative flex-1 space-y-3 overflow-y-auto p-4"
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!isDraggingFile) setIsDraggingFile(true);
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget === e.target) setIsDraggingFile(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDraggingFile(false);
+                if (e.dataTransfer?.files?.length) {
+                  void readFilesIntoPending(e.dataTransfer.files);
+                }
+              }}
+            >
+              {isDraggingFile && (
+                <div className="pointer-events-none absolute inset-2 z-20 flex flex-col items-center justify-center rounded-md border-2 border-dashed border-amber-400/80 bg-[#11151a]/90 text-xs font-medium text-amber-200">
+                  <Paperclip className="mb-1.5 h-5 w-5 text-amber-400" />
+                  <span>Solte arquivos aqui (imagem, áudio, vídeo, PDF, texto…)</span>
+                </div>
+              )}
+
               {activeConversation.messages.length === 0 ? (
                 <div className="space-y-4 py-4">
                   <div className="rounded border border-[#252b34] bg-[#1a1f26] p-3.5 text-xs leading-relaxed text-[#b8c1ce]">
@@ -753,7 +1217,9 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
                       Converse sobre seu projeto ({project.bpm} BPM · {channel.name})
                     </p>
                     <p className="text-[#8e98a8]">
-                      Peça dicas de mixagem, escalas, acordes ou comandos diretos para ajustar BPM, Swing, canais e notas. As conversas ficam salvas automaticamente via cookie neste navegador.
+                      Usa <strong className="text-[#cfd6df]">Tools</strong> (BPM, Swing, canais, steps e notas),{' '}
+                      <strong className="text-[#cfd6df]">Vision</strong>, <strong className="text-[#cfd6df]">Thinking</strong>{' '}
+                      e arquivos de qualquer formato. As conversas ficam salvas via cookie neste navegador (somente metadados dos anexos).
                     </p>
                   </div>
 
@@ -774,11 +1240,59 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
               ) : (
                 activeConversation.messages.map((msg) => {
                   const isUser = msg.role === 'user';
+                  const msgActions = getMessageActions(msg);
+                  const isArrayMode = Boolean(msg.actions && msg.actions.length > 0);
+                  const allApplied =
+                    msgActions.length > 0 && msgActions.every((_, i) => isActionApplied(msg, i));
+                  const thinkingOpen = Boolean(expandedThinkingIds[msg.id]);
+
                   return (
                     <div
                       key={msg.id}
                       className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
                     >
+                      {/* Collapsible Thinking Summary */}
+                      {!isUser && msg.thinking && (
+                        <div className="mb-1.5 max-w-[88%] rounded border border-violet-500/30 bg-violet-500/5">
+                          <button
+                            type="button"
+                            onClick={() => toggleThinking(msg.id)}
+                            aria-expanded={thinkingOpen}
+                            className="flex w-full items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-violet-300 hover:text-violet-200"
+                          >
+                            <Brain className="h-3 w-3 shrink-0" />
+                            <span>Raciocínio</span>
+                            <ChevronDown
+                              className={`ml-auto h-3 w-3 transition-transform ${
+                                thinkingOpen ? 'rotate-180' : ''
+                              }`}
+                            />
+                          </button>
+                          {thinkingOpen && (
+                            <div className="border-t border-violet-500/20 px-2.5 py-1.5 text-[11px] leading-relaxed text-[#b7bed0] whitespace-pre-wrap break-words">
+                              {renderFormattedText(msg.thinking)}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* User Attachment Metadata Chips */}
+                      {isUser && msg.attachments && msg.attachments.length > 0 && (
+                        <div className="mb-1 flex max-w-[88%] flex-wrap justify-end gap-1">
+                          {msg.attachments.map((att, idx) => (
+                            <span
+                              key={`${msg.id}_att_${idx}`}
+                              className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-[#1b2027] px-2 py-0.5 text-[10px] text-amber-100"
+                            >
+                              {renderAttachmentIcon(att.kind, 'h-2.5 w-2.5 text-amber-400')}
+                              <span className="max-w-[140px] truncate">{att.name}</span>
+                              <span className="text-[#8e98a8]">{formatFileSize(att.size)}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Message Bubble */}
                       <div
                         className={`max-w-[88%] rounded-md px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap break-words ${
                           isUser
@@ -786,31 +1300,97 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
                             : 'bg-[#1d2229] border border-[#2a313c] text-[#e1e6ed]'
                         }`}
                       >
-                        {msg.content}
+                        {isUser ? msg.content : renderFormattedText(msg.content)}
                       </div>
 
-                      {!isUser && msg.action && (
-                        <button
-                          type="button"
-                          disabled={Boolean(msg.actionApplied)}
-                          onClick={() =>
-                            handleApplyAgentAction(activeConversation.id, msg.id, msg.action!)
-                          }
-                          className={`mt-1.5 flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                            msg.actionApplied
-                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 cursor-default'
-                              : 'border-amber-500/50 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
-                          }`}
-                        >
-                          {msg.actionApplied ? (
-                            <Check className="h-3 w-3" />
-                          ) : (
-                            <Sparkles className="h-3 w-3" />
+                      {/* Tools Used Row */}
+                      {!isUser && msg.toolsUsed && msg.toolsUsed.length > 0 && (
+                        <div className="mt-1 flex max-w-[88%] flex-wrap items-center gap-1">
+                          {msg.toolsUsed.map((toolName) => (
+                            <span
+                              key={toolName}
+                              className="inline-flex items-center gap-1 rounded border border-[#2c3440] bg-[#14181e] px-1.5 py-0.5 font-mono text-[10px] text-[#8e98a8]"
+                            >
+                              <Wrench className="h-2.5 w-2.5 text-amber-400/80" />
+                              <span>{TOOL_LABELS[toolName] ?? toolName}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Action Buttons (single or multi-tool + Apply All) */}
+                      {!isUser && msgActions.length > 0 && (
+                        <div className="mt-1.5 flex max-w-[92%] flex-wrap items-center gap-1.5">
+                          {msgActions.length > 1 && (
+                            <button
+                              type="button"
+                              disabled={allApplied}
+                              onClick={() => handleApplyAllActions(activeConversation.id, msg)}
+                              className={`flex items-center gap-1 rounded border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                allApplied
+                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 cursor-default'
+                                  : 'border-amber-400/70 bg-amber-500 text-[#111315] hover:bg-amber-400'
+                              }`}
+                            >
+                              <CheckCheck className="h-3.5 w-3.5" />
+                              <span>
+                                {allApplied ? 'Tudo aplicado' : `Aplicar tudo (${msgActions.length})`}
+                              </span>
+                            </button>
                           )}
-                          <span>
-                            {msg.actionApplied ? `Aplicado: ${msg.action.label}` : msg.action.label}
-                          </span>
-                        </button>
+
+                          {msgActions.map((act, idx) => {
+                            const applied = isActionApplied(msg, idx);
+                            return (
+                              <button
+                                key={`${msg.id}_act_${idx}`}
+                                type="button"
+                                disabled={applied}
+                                onClick={() =>
+                                  handleApplyAgentAction(
+                                    activeConversation.id,
+                                    msg.id,
+                                    act,
+                                    idx,
+                                    isArrayMode
+                                  )
+                                }
+                                className={`flex items-center gap-1 rounded border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                  applied
+                                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 cursor-default'
+                                    : 'border-amber-500/50 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                                }`}
+                              >
+                                {applied ? (
+                                  <Check className="h-3 w-3" />
+                                ) : (
+                                  <Sparkles className="h-3 w-3" />
+                                )}
+                                <span>{applied ? `Aplicado: ${act.label}` : act.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Grounded Web Sources */}
+                      {!isUser && msg.sources && msg.sources.length > 0 && (
+                        <div className="mt-1.5 flex max-w-[90%] flex-wrap gap-1.5">
+                          {msg.sources
+                            .filter((s) => isSafeHttpUrl(s.url))
+                            .map((s) => (
+                              <a
+                                key={s.url}
+                                href={s.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/20"
+                              >
+                                <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                                <span className="max-w-[180px] truncate">{s.title || s.url}</span>
+                              </a>
+                            ))}
+                        </div>
                       )}
                     </div>
                   );
@@ -834,29 +1414,85 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Chat Input Footer */}
+            {/* Chat Input Footer with File Attachments (All Formats) */}
             <form
               onSubmit={handleChatSubmit}
               className="border-t border-[#262d37] bg-[#13171c] p-3"
             >
-              <div className="flex items-end gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                aria-label="Anexar arquivos de qualquer formato"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    void readFilesIntoPending(e.target.files);
+                  }
+                  e.target.value = '';
+                }}
+              />
+
+              {pendingAttachments.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-1.5">
+                  {pendingAttachments.map((att) => (
+                    <div
+                      key={att.id}
+                      className="flex items-center gap-1.5 rounded border border-[#2f3744] bg-[#1a2028] px-2 py-1 text-[11px] text-[#dbe1ea]"
+                    >
+                      {att.previewUrl ? (
+                        <img
+                          src={att.previewUrl}
+                          alt={att.name}
+                          className="h-6 w-6 rounded object-cover"
+                        />
+                      ) : (
+                        renderAttachmentIcon(att.kind, 'h-3.5 w-3.5 text-amber-400')
+                      )}
+                      <span className="max-w-[130px] truncate">{att.name}</span>
+                      <span className="text-[10px] text-[#7c8798]">{formatFileSize(att.size)}</span>
+                      <button
+                        type="button"
+                        onClick={() => removePendingAttachment(att.id)}
+                        aria-label={`Remover ${att.name}`}
+                        className="rounded p-0.5 text-[#7c8798] hover:text-red-400"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex items-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={chatLoading || pendingAttachments.length >= MAX_ATTACHMENTS}
+                  title="Anexar arquivo (imagem, áudio, vídeo, PDF, texto ou qualquer formato)"
+                  aria-label="Anexar arquivo"
+                  className="flex h-[42px] w-[38px] shrink-0 items-center justify-center rounded border border-[#2e343e] bg-[#181c23] text-[#9aa4b2] hover:border-amber-500/50 hover:text-amber-300 disabled:opacity-40"
+                >
+                  <Paperclip className="h-4 w-4" />
+                </button>
                 <textarea
                   rows={2}
                   aria-label="Mensagem para o AI Agent"
                   value={chatInput}
                   onChange={(e) => setChatInput(e.target.value)}
+                  onPaste={handleTextareaPaste}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
                       void sendChatMessage();
                     }
                   }}
-                  placeholder="Pergunte algo ou peça uma alteração no beat… (Enter envia)"
+                  placeholder="Pergunte, cole uma imagem ou anexe arquivos… (Enter envia)"
                   className="min-h-[42px] max-h-28 flex-1 resize-none rounded border border-[#2e343e] bg-[#0f1216] px-3 py-2 text-xs text-white placeholder-[#5f6a79] outline-none focus:border-amber-500"
                 />
                 <button
                   type="submit"
-                  disabled={chatLoading || !chatInput.trim()}
+                  disabled={chatLoading || (!chatInput.trim() && pendingAttachments.length === 0)}
                   aria-label="Enviar mensagem"
                   className="flex h-[42px] shrink-0 items-center justify-center gap-1.5 rounded bg-amber-500 px-3 text-xs font-semibold text-[#111315] hover:bg-amber-400 disabled:opacity-50"
                 >

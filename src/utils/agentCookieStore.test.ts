@@ -5,6 +5,7 @@ import {
   createAgentConversation,
   deriveConversationTitle,
   deserializeAgentSessionFromCookieHeader,
+  sanitizeSources,
   serializeAgentSessionToCookies,
   validateAgentAction,
   type AgentSessionData,
@@ -27,22 +28,38 @@ test('deriveConversationTitle truncates cleanly on word boundaries', () => {
   assert.ok(title.length <= 34);
 });
 
-test('cookie serialization round-trips multiple conversations and Portuguese UTF-8 text', () => {
-  const c1 = createAgentConversation('Sessão Trap');
+test('cookie serialization round-trips multiple conversations, actions[], sources, thinking, and attachment meta', () => {
+  const c1 = createAgentConversation('Trap BR');
   c1.messages.push(
     {
       id: 'm1',
       role: 'user',
-      content: 'Ajusta o BPM para 140 e dá uma dica de mixagem no grave.',
+      content: 'Analisa este print e cria um beat de trap brasileiro.',
       createdAt: '2026-12-25T12:00:00.000Z',
+      attachments: [
+        { name: 'mixer.png', mimeType: 'image/png', size: 12345, kind: 'image' },
+      ],
     },
     {
       id: 'm2',
       role: 'assistant',
-      content: 'Beleza! Aplique um corte low-cut em 30Hz e sidechain suave.',
+      content: 'Pronto! Montei kick e snare pro Trap BR.',
       createdAt: '2026-12-25T12:00:05.000Z',
-      action: { type: 'set_bpm', bpm: 140, label: 'Ajustar BPM para 140' },
-      actionApplied: true,
+      thinking: 'Escolhi kick sincopado e snare nos tempos 2 e 4.',
+      toolsUsed: ['set_step_pattern', 'set_bpm'],
+      sources: [
+        { url: 'https://example.com/trap-br', title: 'Guia Trap BR' },
+      ],
+      actions: [
+        { type: 'set_bpm', bpm: 140, label: 'BPM 140' },
+        {
+          type: 'set_step_pattern',
+          channelName: 'Kick Sub',
+          steps: [1, 0, 0, 0, 0, 0, 0, 0.9, 0, 0, 1, 0, 0, 0, 0, 0],
+          label: 'Kick Trap BR',
+        },
+      ],
+      appliedActionIndexes: [0],
     }
   );
   const c2 = createAgentConversation('Lo-Fi Café');
@@ -66,13 +83,15 @@ test('cookie serialization round-trips multiple conversations and Portuguese UTF
   assert.ok(restored);
   assert.equal(restored.activeConversationId, c2.id);
   assert.equal(restored.conversations.length, 2);
-  assert.equal(restored.conversations[0].messages[0].content, c1.messages[0].content);
-  assert.equal(restored.conversations[0].messages[1].action?.type, 'set_bpm');
-  assert.equal(restored.conversations[0].messages[1].actionApplied, true);
-  assert.equal(restored.conversations[1].title, 'Lo-Fi Café');
+  assert.equal(restored.conversations[0].messages[0].attachments?.[0].name, 'mixer.png');
+  assert.equal(restored.conversations[0].messages[1].thinking?.includes('sincopado'), true);
+  assert.equal(restored.conversations[0].messages[1].toolsUsed?.length, 2);
+  assert.equal(restored.conversations[0].messages[1].sources?.[0].url, 'https://example.com/trap-br');
+  assert.equal(restored.conversations[0].messages[1].actions?.length, 2);
+  assert.deepEqual(restored.conversations[0].messages[1].appliedActionIndexes, [0]);
 });
 
-test('cookie serialization trims older content gracefully when exceeding byte budget', () => {
+test('cookie serialization trims thinking and older messages gracefully when exceeding byte budget', () => {
   const c1 = createAgentConversation('Conversa Longa');
   for (let i = 0; i < 40; i += 1) {
     c1.messages.push({
@@ -80,6 +99,7 @@ test('cookie serialization trims older content gracefully when exceeding byte bu
       role: i % 2 === 0 ? 'user' : 'assistant',
       content: `Mensagem número ${i} com bastante contexto de produção musical, mixagem e masterização para testar o limite do cookie.`,
       createdAt: `2026-12-25T12:${String(i).padStart(2, '0')}:00.000Z`,
+      thinking: 'Raciocínio intermediário extenso '.repeat(8),
     });
   }
   const session: AgentSessionData = {
@@ -97,7 +117,6 @@ test('cookie serialization trims older content gracefully when exceeding byte bu
   const restored = deserializeAgentSessionFromCookieHeader(buildCookieHeader(plan));
   assert.ok(restored);
   assert.ok(restored.conversations[0].messages.length >= 1);
-  // Most recent message must be preserved
   const lastMsg = restored.conversations[0].messages.at(-1);
   assert.ok(lastMsg?.content.includes('Mensagem número 39'));
 });
@@ -109,7 +128,7 @@ test('deserializeAgentSessionFromCookieHeader recovers safely from corrupted coo
   assert.equal(deserializeAgentSessionFromCookieHeader('forja_agent_meta=1; forja_agent_c0=!!!invalid!!!'), null);
 });
 
-test('validateAgentAction clamps numbers and enforces allowed instrument kinds', () => {
+test('validateAgentAction and sanitizeSources enforce safe types, bounds, and URLs', () => {
   const bpm = validateAgentAction({ type: 'set_bpm', bpm: 999 });
   assert.deepEqual(bpm, { type: 'set_bpm', bpm: 240, label: 'Ajustar BPM para 240' });
 
@@ -119,5 +138,20 @@ test('validateAgentAction clamps numbers and enforces allowed instrument kinds',
     assert.equal(ch.kind, 'synth_lead');
   }
 
-  assert.equal(validateAgentAction({ type: 'compose_notes', notes: [] }), undefined);
+  const pattern = validateAgentAction({
+    type: 'set_step_pattern',
+    channelName: 'Kick Sub',
+    steps: [1.8, -0.5, 0.7],
+  });
+  assert.equal(pattern?.type, 'set_step_pattern');
+  if (pattern?.type === 'set_step_pattern') {
+    assert.deepEqual(pattern.steps, [1, 0, 0.7]);
+  }
+
+  const sources = sanitizeSources([
+    { url: 'javascript:alert(1)', title: 'Bad' },
+    { url: 'data:text/html,<script>', title: 'Bad2' },
+    { url: 'https://forja-studio-omega.vercel.app', title: 'OK' },
+  ]);
+  assert.deepEqual(sources, [{ url: 'https://forja-studio-omega.vercel.app', title: 'OK' }]);
 });

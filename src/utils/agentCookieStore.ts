@@ -18,13 +18,22 @@ const ALLOWED_INSTRUMENT_KINDS: ReadonlySet<InstrumentKind> = new Set([
   'sampler',
 ]);
 
+export type AgentThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
+
 export type AgentAction =
   | { type: 'set_bpm'; bpm: number; label: string }
   | { type: 'set_swing'; swing: number; label: string }
   | { type: 'add_channel'; name: string; kind: InstrumentKind; label: string }
   | {
+      type: 'set_step_pattern';
+      channelName: string;
+      steps: number[];
+      label: string;
+    }
+  | {
       type: 'compose_notes';
       summary: string;
+      channelName?: string;
       notes: Array<{
         midi: number;
         startStep: number;
@@ -34,13 +43,31 @@ export type AgentAction =
       label: string;
     };
 
+export interface AgentSource {
+  url: string;
+  title?: string;
+}
+
+export interface AgentAttachmentMeta {
+  name: string;
+  mimeType: string;
+  size: number;
+  kind: 'image' | 'audio' | 'video' | 'pdf' | 'text' | 'file';
+}
+
 export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   createdAt: string;
+  thinking?: string;
+  toolsUsed?: string[];
+  sources?: AgentSource[];
+  attachments?: AgentAttachmentMeta[];
   action?: AgentAction;
   actionApplied?: boolean;
+  actions?: AgentAction[];
+  appliedActionIndexes?: number[];
 }
 
 export interface AgentConversation {
@@ -60,6 +87,59 @@ export interface CookieWritePlan {
   chunks: Array<{ name: string; value: string }>;
   chunkCount: number;
   trimmed: boolean;
+}
+
+export function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeSources(raw: unknown): AgentSource[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: AgentSource[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const url = typeof obj.url === 'string' ? obj.url.trim() : '';
+    if (!url || seen.has(url) || !isSafeHttpUrl(url)) continue;
+    seen.add(url);
+    out.push({
+      url: url.slice(0, 500),
+      ...(typeof obj.title === 'string' && obj.title.trim()
+        ? { title: obj.title.trim().slice(0, 120) }
+        : {}),
+    });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+export function sanitizeAttachmentMetaList(raw: unknown): AgentAttachmentMeta[] {
+  if (!Array.isArray(raw)) return [];
+  const allowedKinds = new Set(['image', 'audio', 'video', 'pdf', 'text', 'file']);
+  return raw
+    .slice(0, 6)
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const obj = item as Record<string, unknown>;
+      const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 80) : '';
+      if (!name) return null;
+      const kind = typeof obj.kind === 'string' && allowedKinds.has(obj.kind)
+        ? (obj.kind as AgentAttachmentMeta['kind'])
+        : 'file';
+      return {
+        name,
+        mimeType: typeof obj.mimeType === 'string' ? obj.mimeType.slice(0, 80) : 'application/octet-stream',
+        size: Math.max(0, Math.round(Number(obj.size) || 0)),
+        kind,
+      };
+    })
+    .filter((a): a is AgentAttachmentMeta => a !== null);
 }
 
 export function deriveConversationTitle(text: string): string {
@@ -136,6 +216,26 @@ export function validateAgentAction(raw: unknown): AgentAction | undefined {
     };
   }
 
+  if (type === 'set_step_pattern' && Array.isArray(obj.steps)) {
+    const channelName = typeof obj.channelName === 'string' && obj.channelName.trim()
+      ? obj.channelName.trim().slice(0, 40)
+      : '';
+    if (!channelName) return undefined;
+    const steps = obj.steps
+      .slice(0, 64)
+      .map((v) => Number(clamp(Number(v) || 0, 0, 1).toFixed(2)));
+    if (steps.length === 0) return undefined;
+    const activeCount = steps.filter((v) => v > 0).length;
+    return {
+      type: 'set_step_pattern',
+      channelName,
+      steps,
+      label: typeof obj.label === 'string' && obj.label.trim()
+        ? obj.label.trim().slice(0, 80)
+        : `Aplicar ${activeCount} steps em ${channelName}`,
+    };
+  }
+
   if (type === 'compose_notes' && Array.isArray(obj.notes)) {
     const notes = obj.notes
       .slice(0, 96)
@@ -152,12 +252,16 @@ export function validateAgentAction(raw: unknown): AgentAction | undefined {
       .filter((n): n is NonNullable<typeof n> => n !== null);
 
     if (notes.length === 0) return undefined;
+    const channelName = typeof obj.channelName === 'string' && obj.channelName.trim()
+      ? obj.channelName.trim().slice(0, 40)
+      : undefined;
     const summary = typeof obj.summary === 'string' && obj.summary.trim()
       ? obj.summary.trim().slice(0, 120)
       : `${notes.length} notas compostas`;
     return {
       type: 'compose_notes',
       summary,
+      ...(channelName ? { channelName } : {}),
       notes,
       label: typeof obj.label === 'string' && obj.label.trim()
         ? obj.label.trim().slice(0, 80)
@@ -166,6 +270,14 @@ export function validateAgentAction(raw: unknown): AgentAction | undefined {
   }
 
   return undefined;
+}
+
+export function validateAgentActions(raw: unknown): AgentAction[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, 10)
+    .map((item) => validateAgentAction(item))
+    .filter((a): a is AgentAction => Boolean(a));
 }
 
 export function sanitizeAgentSession(raw: unknown): AgentSessionData | null {
@@ -196,12 +308,34 @@ export function sanitizeAgentSession(raw: unknown): AgentSessionData | null {
               const content = typeof msg.content === 'string' ? msg.content.slice(0, 4000) : '';
               if (!role || !content) return null;
               const action = validateAgentAction(msg.action);
+              const actions = validateAgentActions(msg.actions);
+              const sources = sanitizeSources(msg.sources);
+              const attachments = sanitizeAttachmentMetaList(msg.attachments);
+              const thinking = typeof msg.thinking === 'string' && msg.thinking.trim()
+                ? msg.thinking.trim().slice(0, 600)
+                : undefined;
+              const toolsUsed = Array.isArray(msg.toolsUsed)
+                ? msg.toolsUsed.slice(0, 12).map((t) => String(t).slice(0, 40))
+                : undefined;
+              const appliedActionIndexes = Array.isArray(msg.appliedActionIndexes)
+                ? msg.appliedActionIndexes
+                    .map((n) => Math.round(Number(n)))
+                    .filter((n) => Number.isFinite(n) && n >= 0 && n < 20)
+                : undefined;
+
               return {
                 id: typeof msg.id === 'string' && msg.id.trim() ? msg.id.trim().slice(0, 48) : `msg_${cIdx}_${mIdx}`,
                 role,
                 content,
                 createdAt: typeof msg.createdAt === 'string' ? msg.createdAt : updatedAt,
+                ...(thinking ? { thinking } : {}),
+                ...(toolsUsed && toolsUsed.length > 0 ? { toolsUsed } : {}),
+                ...(sources.length > 0 ? { sources } : {}),
+                ...(attachments.length > 0 ? { attachments } : {}),
                 ...(action ? { action, actionApplied: Boolean(msg.actionApplied) } : {}),
+                ...(actions.length > 0
+                  ? { actions, ...(appliedActionIndexes ? { appliedActionIndexes } : {}) }
+                  : {}),
               };
             })
             .filter((m): m is AgentMessage => m !== null)
@@ -258,7 +392,14 @@ function compactSessionForCookie(data: AgentSessionData) {
         r: msg.role === 'user' ? 'u' : 'a',
         x: msg.content,
         t: msg.createdAt,
+        ...(msg.thinking ? { th: msg.thinking.slice(0, 320) } : {}),
+        ...(msg.toolsUsed?.length ? { tu: msg.toolsUsed } : {}),
+        ...(msg.sources?.length ? { sr: msg.sources } : {}),
+        ...(msg.attachments?.length ? { at: msg.attachments } : {}),
         ...(msg.action ? { k: msg.action, p: msg.actionApplied ? 1 : 0 } : {}),
+        ...(msg.actions?.length
+          ? { ks: msg.actions, pa: msg.appliedActionIndexes ?? [] }
+          : {}),
       })),
     })),
   };
@@ -267,7 +408,6 @@ function compactSessionForCookie(data: AgentSessionData) {
 function expandSessionFromCookie(compact: unknown): AgentSessionData | null {
   if (!compact || typeof compact !== 'object') return null;
   const obj = compact as Record<string, unknown>;
-  // Support both compact and verbose shapes
   if (Array.isArray(obj.conversations)) {
     return sanitizeAgentSession(compact);
   }
@@ -289,8 +429,14 @@ function expandSessionFromCookie(compact: unknown): AgentSessionData | null {
                 role: m.r === 'u' ? 'user' : m.r === 'a' ? 'assistant' : m.r,
                 content: m.x,
                 createdAt: m.t,
+                thinking: m.th,
+                toolsUsed: m.tu,
+                sources: m.sr,
+                attachments: m.at,
                 action: m.k,
                 actionApplied: Boolean(m.p),
+                actions: m.ks,
+                appliedActionIndexes: m.pa,
               };
             })
           : [],
@@ -317,24 +463,36 @@ export function serializeAgentSessionToCookies(
   let encoded = encodeBase64Url(JSON.stringify(compactSessionForCookie(working)));
   let trimmed = false;
 
-  // Step 1: Drop bulky compose_notes payloads from older messages first
+  // Step 1: Drop optional thinking summaries first (never alters visible chat text)
   if (encoded.length > maxTotal) {
     trimmed = true;
     for (const conv of working.conversations) {
+      for (const m of conv.messages) {
+        delete m.thinking;
+      }
+    }
+    encoded = encodeBase64Url(JSON.stringify(compactSessionForCookie(working)));
+  }
+
+  // Step 2: Drop bulky action payloads from older messages
+  if (encoded.length > maxTotal) {
+    for (const conv of working.conversations) {
       for (let i = 0; i < conv.messages.length - 1; i += 1) {
-        if (conv.messages[i].action?.type === 'compose_notes') {
+        if (conv.messages[i].action?.type === 'compose_notes' || conv.messages[i].action?.type === 'set_step_pattern') {
           delete conv.messages[i].action;
+        }
+        if (conv.messages[i].actions?.length) {
+          delete conv.messages[i].actions;
         }
       }
     }
     encoded = encodeBase64Url(JSON.stringify(compactSessionForCookie(working)));
   }
 
-  // Step 2: Trim oldest messages from non-active conversations, then active conversation
+  // Step 3: Trim oldest messages from non-active conversations, then active conversation
   let guard = 0;
   while (encoded.length > maxTotal && guard < 200) {
     guard += 1;
-    trimmed = true;
     const otherWithMsgs = working.conversations
       .filter((c) => c.id !== working.activeConversationId && c.messages.length > 0)
       .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))[0];
@@ -349,7 +507,6 @@ export function serializeAgentSessionToCookies(
         const idx = working.conversations.findIndex((c) => c.id !== working.activeConversationId);
         if (idx >= 0) working.conversations.splice(idx, 1);
       } else {
-        // Last resort: truncate the single remaining message
         const msg = active?.messages[0];
         if (msg && msg.content.length > 120) {
           msg.content = `${msg.content.slice(0, Math.floor(msg.content.length * 0.7))}…`;
@@ -444,7 +601,6 @@ export function saveAgentSessionToCookies(data: AgentSessionData): { trimmed: bo
   for (const chunk of plan.chunks) {
     document.cookie = `${chunk.name}=${chunk.value}; ${attrs}`;
   }
-  // Clean up any stale chunks from previous larger states
   for (let i = plan.chunkCount; i < AGENT_COOKIE_MAX_CHUNKS; i += 1) {
     document.cookie = `${AGENT_COOKIE_CHUNK_PREFIX}${i}=; ${expireAttrs}`;
   }

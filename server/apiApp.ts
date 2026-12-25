@@ -127,6 +127,12 @@ function extractGeminiError(err: unknown): { status: number; message: string } {
       message: 'Cota excedida ou modelo exige chave com faturamento ativo. Verifique sua GEMINI_API_KEY.',
     };
   }
+  if (lower.includes('high demand') || lower.includes('unavailable') || lower.includes('503') || lower.includes('overloaded')) {
+    return {
+      status: 503,
+      message: 'O modelo está com alta demanda temporária. Aguarde alguns segundos e tente novamente.',
+    };
+  }
   if (lower.includes('not_found') || lower.includes('404')) {
     return {
       status: 404,
@@ -148,7 +154,7 @@ function clampNum(v: unknown, min: number, max: number, fallback: number): numbe
 export function createApiApp(): Express {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '10mb' }));
 
   // Safe capability inspection (no secret values returned)
   app.get('/api/status', (_req: Request, res: Response) => {
@@ -442,7 +448,7 @@ export function createApiApp(): Express {
     }
   });
 
-  // AI Agent Multi-turn Chat -> natural Portuguese reply + optional structured DAW action
+  // AI Agent Multi-turn Chat -> Tools (Function Calling + optional Web Search/URL Context), Thinking, Vision & All File Formats
   app.post('/api/ai/agent-chat', aiRateLimiter, async (req: Request, res: Response) => {
     const ai = getAiClient();
     if (!ai) {
@@ -459,7 +465,7 @@ export function createApiApp(): Express {
         if (!m || typeof m !== 'object') return null;
         const item = m as Record<string, unknown>;
         const role = item.role === 'user' || item.role === 'assistant' ? item.role : null;
-        const content = typeof item.content === 'string' ? item.content.trim().slice(0, 1200) : '';
+        const content = typeof item.content === 'string' ? item.content.trim().slice(0, 1800) : '';
         if (!role || !content) return null;
         return { role, content };
       })
@@ -468,10 +474,88 @@ export function createApiApp(): Express {
           m !== null
       );
 
-    if (messages.length === 0 || messages[messages.length - 1].role !== 'user') {
-      res.status(400).json({ error: 'Envie uma mensagem válida para o AI Agent.' });
+    // Parse & validate multimodal attachments of any format
+    const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    const attachmentBlocks: Array<Record<string, unknown>> = [];
+    const attachmentDescriptions: string[] = [];
+
+    const allowedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+    const allowedAudioMimes = new Set([
+      'audio/wav',
+      'audio/x-wav',
+      'audio/wave',
+      'audio/mpeg',
+      'audio/mp3',
+      'audio/ogg',
+      'audio/webm',
+      'audio/mp4',
+      'audio/x-m4a',
+      'audio/flac',
+      'audio/aac',
+    ]);
+    const allowedVideoMimes = new Set(['video/mp4', 'video/webm', 'video/quicktime']);
+    const MAX_BASE64_LEN = 4_800_000; // ~3.5 MB binary
+
+    for (const rawAtt of rawAttachments.slice(0, 4)) {
+      if (!rawAtt || typeof rawAtt !== 'object') continue;
+      const att = rawAtt as Record<string, unknown>;
+      const name = String(att.name || 'arquivo').trim().slice(0, 80);
+      const mimeType = String(att.mimeType || 'application/octet-stream').trim().toLowerCase().slice(0, 80);
+      const size = Math.max(0, Math.round(Number(att.size) || 0));
+      const dataBase64 = typeof att.dataBase64 === 'string' ? att.dataBase64.replace(/^data:[^;]+;base64,/, '').trim() : '';
+      const textContent = typeof att.textContent === 'string' ? att.textContent.slice(0, 24_000) : '';
+
+      if (textContent) {
+        attachmentBlocks.push({
+          type: 'text',
+          text: `[Arquivo de texto anexado: ${name} (${mimeType})]\n${textContent}`,
+        });
+        attachmentDescriptions.push(`${name} (texto)`);
+      } else if (dataBase64 && dataBase64.length <= MAX_BASE64_LEN && /^[A-Za-z0-9+/=]+$/.test(dataBase64)) {
+        if (allowedImageMimes.has(mimeType)) {
+          attachmentBlocks.push({ type: 'image', mime_type: mimeType, data: dataBase64 });
+          attachmentDescriptions.push(`${name} (imagem)`);
+        } else if (allowedAudioMimes.has(mimeType)) {
+          const normalizedMime = mimeType === 'audio/mp3' ? 'audio/mpeg' : mimeType === 'audio/x-wav' || mimeType === 'audio/wave' ? 'audio/wav' : mimeType === 'audio/x-m4a' ? 'audio/mp4' : mimeType;
+          attachmentBlocks.push({ type: 'audio', mime_type: normalizedMime, data: dataBase64 });
+          attachmentDescriptions.push(`${name} (áudio)`);
+        } else if (allowedVideoMimes.has(mimeType)) {
+          attachmentBlocks.push({ type: 'video', mime_type: mimeType, data: dataBase64 });
+          attachmentDescriptions.push(`${name} (vídeo)`);
+        } else if (mimeType === 'application/pdf') {
+          attachmentBlocks.push({ type: 'document', mime_type: 'application/pdf', data: dataBase64 });
+          attachmentDescriptions.push(`${name} (PDF)`);
+        } else {
+          attachmentBlocks.push({
+            type: 'text',
+            text: `[Arquivo binário anexado: ${name} | MIME: ${mimeType} | Tamanho: ${size} bytes. Não foi possível ler bytes brutos inline; oriente o usuário caso seja um formato proprietário como .flp/.als/.zip.]`,
+          });
+          attachmentDescriptions.push(`${name} (${mimeType})`);
+        }
+      } else if (name) {
+        attachmentBlocks.push({
+          type: 'text',
+          text: `[Arquivo mencionado: ${name} | MIME: ${mimeType} | Tamanho: ${size} bytes]`,
+        });
+        attachmentDescriptions.push(name);
+      }
+    }
+
+    if (
+      (messages.length === 0 || messages[messages.length - 1].role !== 'user') &&
+      attachmentBlocks.length === 0
+    ) {
+      res.status(400).json({ error: 'Envie uma mensagem ou anexe um arquivo para o AI Agent.' });
       return;
     }
+
+    const thinkingRaw = String(req.body?.thinkingLevel || 'low');
+    const thinkingLevel: 'minimal' | 'low' | 'medium' | 'high' =
+      thinkingRaw === 'minimal' || thinkingRaw === 'low' || thinkingRaw === 'medium' || thinkingRaw === 'high'
+        ? thinkingRaw
+        : 'low';
+    const useTools = req.body?.useTools !== false;
+    const useWebSearch = Boolean(req.body?.useWebSearch);
 
     const ctx = (req.body?.projectContext && typeof req.body.projectContext === 'object'
       ? req.body.projectContext
@@ -498,17 +582,115 @@ export function createApiApp(): Express {
       'synth_pad',
     ]);
 
+    const dawFunctionTools = [
+      {
+        type: 'function' as const,
+        name: 'set_bpm',
+        description: 'Propor mudança do BPM global do projeto aberto.',
+        parameters: {
+          type: 'object',
+          properties: {
+            bpm: { type: 'number', description: 'Novo andamento entre 40 e 240 BPM.' },
+          },
+          required: ['bpm'],
+        },
+      },
+      {
+        type: 'function' as const,
+        name: 'set_swing',
+        description: 'Propor mudança do swing global do step sequencer.',
+        parameters: {
+          type: 'object',
+          properties: {
+            swing: { type: 'number', description: 'Swing entre 0.0 (reto) e 0.65 (máximo).' },
+          },
+          required: ['swing'],
+        },
+      },
+      {
+        type: 'function' as const,
+        name: 'add_channel',
+        description: 'Propor criação de um novo canal de instrumento no Channel Rack.',
+        parameters: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'Nome curto do canal.' },
+            kind: {
+              type: 'string',
+              enum: [
+                'drum_kick',
+                'drum_snare',
+                'drum_hihat',
+                'drum_clap',
+                'synth_bass',
+                'synth_lead',
+                'synth_pad',
+              ],
+            },
+          },
+          required: ['name', 'kind'],
+        },
+      },
+      {
+        type: 'function' as const,
+        name: 'set_step_pattern',
+        description: `Programar os passos (0 a 1) de um canal existente no Channel Rack para o pattern ativo (${lengthSteps} steps). Use para criar beats completos (ex: Kick Sub, Snare Tight, Hi-Hat, Clap 808).`,
+        parameters: {
+          type: 'object',
+          properties: {
+            channelName: { type: 'string', description: 'Nome exato do canal existente no projeto.' },
+            steps: {
+              type: 'array',
+              items: { type: 'number' },
+              description: `Array com até ${lengthSteps} valores de velocity entre 0 (inativo) e 1 (forte).`,
+            },
+            label: { type: 'string', description: 'Rótulo curto do botão (ex: Kick Trap BR).' },
+          },
+          required: ['channelName', 'steps'],
+        },
+      },
+      {
+        type: 'function' as const,
+        name: 'compose_notes',
+        description: `Criar notas MIDI estruturadas para o Piano Roll de um canal (${lengthSteps} steps).`,
+        parameters: {
+          type: 'object',
+          properties: {
+            channelName: { type: 'string', description: 'Nome do canal alvo (opcional, padrão: canal selecionado).' },
+            summary: { type: 'string', description: 'Resumo curto da linha criada.' },
+            notes: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  midi: { type: 'integer', description: 'Nota MIDI entre 24 e 96.' },
+                  startStep: { type: 'number', description: `Step inicial (0 a ${lengthSteps - 0.25}).` },
+                  durationSteps: { type: 'number', description: `Duração em steps (0.25 a ${lengthSteps}).` },
+                  velocity: { type: 'number', description: 'Intensidade entre 0.1 e 1.0.' },
+                },
+                required: ['midi', 'startStep', 'durationSteps', 'velocity'],
+              },
+            },
+          },
+          required: ['summary', 'notes'],
+        },
+      },
+    ];
+
+    const tools: Array<Record<string, unknown>> = [];
+    if (useTools) {
+      tools.push(...dawFunctionTools);
+    }
+    if (useWebSearch) {
+      tools.push({ type: 'google_search' }, { type: 'url_context' });
+    }
+
     const systemInstruction = [
-      'Você é o AI Agent do Forja Studio, um assistente especialista em produção musical, beatmaking, teoria musical, mixagem e masterização.',
-      'Responda sempre em português do Brasil, de forma direta, criativa e prática (curta e fácil de ler no painel lateral do DAW).',
-      'Você conhece o estado atual do projeto aberto e pode sugerir UMA ação aplicável no projeto quando fizer sentido ou quando o usuário pedir:',
-      '- actionType="set_bpm" com bpm (40 a 240)',
-      '- actionType="set_swing" com swing (0 a 0.65)',
-      '- actionType="add_channel" com channelName e channelKind (drum_kick, drum_snare, drum_hihat, drum_clap, synth_bass, synth_lead, synth_pad)',
-      '- actionType="compose_notes" com summary e notes[] (midi 24..96, startStep 0..lengthSteps-0.25, durationSteps 0.25..lengthSteps, velocity 0.1..1)',
-      '- actionType="none" quando for apenas conversa, dúvida ou dica sem alteração direta no projeto.',
-      'Nunca invente que já aplicou a ação; diga que o usuário pode clicar no botão para aplicar.',
-      'Retorne apenas JSON válido seguindo o schema.',
+      'Você é o AI Agent multimodal do Forja Studio (DAW estilo FL Studio), especialista em beatmaking, teoria musical, mixagem, masterização e análise de áudio/imagem/documentos.',
+      'Responda sempre em português do Brasil, de forma direta, criativa e clara.',
+      'Quando o usuário pedir um beat completo (ex: trap brasileiro, funk, lo-fi, house), você DEVE efetivamente invocar MÚLTIPLAS chamadas de ferramenta (set_step_pattern para Kick/Snare/Hi-Hat/Clap e compose_notes para baixo/melodia/acordes, além de set_bpm/set_swing se apropriado) para montar o beat inteiro!',
+      'Quando o usuário enviar imagens, áudios, vídeos, PDFs ou arquivos de texto/JSON, analise-os detalhadamente e conecte suas dicas ao projeto aberto.',
+      'Nunca diga que já aplicou as mudanças automaticamente, e só diga que os botões de aplicar estão logo abaixo se você realmente tiver invocado as ferramentas nesta resposta.',
     ].join(' ');
 
     const contextBlock = [
@@ -519,6 +701,7 @@ export function createApiApp(): Express {
       `Canal selecionado: ${selectedChannelName} (${selectedChannelKind})`,
       channelsList ? `Canais existentes: ${channelsList}` : '',
       `Clipes na Playlist: ${playlistClipCount}`,
+      attachmentDescriptions.length > 0 ? `Anexos enviados: ${attachmentDescriptions.join(', ')}` : '',
     ]
       .filter(Boolean)
       .join('\n');
@@ -527,134 +710,211 @@ export function createApiApp(): Express {
       .map((m) => `${m.role === 'user' ? 'Usuário' : 'AI Agent'}: ${m.content}`)
       .join('\n\n');
 
-    const inputPrompt = `${contextBlock}\n\n[Histórico da Conversa]\n${transcript}\n\nResponda à última mensagem do Usuário.`;
+    const userContentBlocks: Array<Record<string, unknown>> = [
+      {
+        type: 'text',
+        text: `${contextBlock}\n\n[Histórico da Conversa]\n${transcript || 'Usuário enviou arquivos para análise.'}\n\nResponda à última mensagem/anexo do Usuário.`,
+      },
+      ...attachmentBlocks,
+    ];
+
+    const collectThinkingAndSources = (
+      interaction: { steps?: Array<Record<string, unknown>> },
+      thoughts: string[],
+      sourcesByUrl: Map<string, { url: string; title?: string }>,
+      usedTools: string[]
+    ) => {
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'google_search_call' || step.type === 'google_search_result') {
+          usedTools.push('google_search');
+        } else if (step.type === 'url_context_call' || step.type === 'url_context_result') {
+          usedTools.push('url_context');
+        } else if (step.type === 'thought' && Array.isArray(step.summary)) {
+          const text = step.summary
+            .filter((b: unknown): b is { type: string; text: string } =>
+              Boolean(b && typeof b === 'object' && (b as Record<string, unknown>).type === 'text' && typeof (b as Record<string, unknown>).text === 'string')
+            )
+            .map((b) => b.text)
+            .join('')
+            .trim();
+          if (text) thoughts.push(text);
+        } else if (step.type === 'model_output' && Array.isArray(step.content)) {
+          for (const block of step.content) {
+            if (block && typeof block === 'object' && (block as Record<string, unknown>).type === 'text') {
+              const annotations = (block as Record<string, unknown>).annotations;
+              if (Array.isArray(annotations)) {
+                for (const ann of annotations) {
+                  if (ann && typeof ann === 'object' && (ann as Record<string, unknown>).type === 'url_citation') {
+                    const url = String((ann as Record<string, unknown>).url || '').trim();
+                    if ((url.startsWith('https://') || url.startsWith('http://')) && !sourcesByUrl.has(url)) {
+                      const title = typeof (ann as Record<string, unknown>).title === 'string'
+                        ? String((ann as Record<string, unknown>).title).trim().slice(0, 120)
+                        : undefined;
+                      sourcesByUrl.set(url, { url: url.slice(0, 500), ...(title ? { title } : {}) });
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+
+    const collectedActions: Array<Record<string, unknown>> = [];
+    const toolsUsed: string[] = [];
+    const thoughts: string[] = [];
+    const sourcesByUrl = new Map<string, { url: string; title?: string }>();
+
+    const executeToolCall = (name: string, args: Record<string, unknown>): Record<string, unknown> => {
+      if (name === 'set_bpm' && Number.isFinite(Number(args.bpm))) {
+        const nextBpm = Math.round(clampNum(args.bpm, 40, 240, bpm));
+        collectedActions.push({ type: 'set_bpm', bpm: nextBpm, label: `BPM → ${nextBpm}` });
+        toolsUsed.push('set_bpm');
+        return { status: 'prepared', bpm: nextBpm };
+      }
+      if (name === 'set_swing' && Number.isFinite(Number(args.swing))) {
+        const nextSwing = Number(clampNum(args.swing, 0, 0.65, swing).toFixed(2));
+        const pct = Math.round((nextSwing / 0.65) * 100);
+        collectedActions.push({ type: 'set_swing', swing: nextSwing, label: `Swing → ${pct}%` });
+        toolsUsed.push('set_swing');
+        return { status: 'prepared', swing: nextSwing, percent: pct };
+      }
+      if (name === 'add_channel' && args.name) {
+        const kind = typeof args.kind === 'string' && allowedKinds.has(args.kind)
+          ? args.kind
+          : 'synth_lead';
+        const chName = String(args.name).trim().slice(0, 32) || 'Novo Canal';
+        collectedActions.push({ type: 'add_channel', name: chName, kind, label: `+ Canal "${chName}"` });
+        toolsUsed.push('add_channel');
+        return { status: 'prepared', channelName: chName, kind };
+      }
+      if (name === 'set_step_pattern' && args.channelName && Array.isArray(args.steps)) {
+        const chName = String(args.channelName).trim().slice(0, 40);
+        const steps = args.steps
+          .slice(0, lengthSteps)
+          .map((v) => Number(clampNum(v, 0, 1, 0).toFixed(2)));
+        while (steps.length < lengthSteps) steps.push(0);
+        const activeCount = steps.filter((v) => v > 0).length;
+        const label = typeof args.label === 'string' && args.label.trim()
+          ? args.label.trim().slice(0, 80)
+          : `${chName} (${activeCount} steps)`;
+        collectedActions.push({ type: 'set_step_pattern', channelName: chName, steps, label });
+        toolsUsed.push('set_step_pattern');
+        return { status: 'prepared', channelName: chName, activeSteps: activeCount };
+      }
+      if (name === 'compose_notes' && Array.isArray(args.notes)) {
+        const targetName = typeof args.channelName === 'string' && args.channelName.trim()
+          ? args.channelName.trim().slice(0, 40)
+          : selectedChannelName;
+        const notes = args.notes.slice(0, 96).map((n) => {
+          const item = (n && typeof n === 'object' ? n : {}) as Record<string, unknown>;
+          return {
+            midi: Math.round(clampNum(item.midi, 24, 96, 60)),
+            startStep: Number(clampNum(item.startStep, 0, Math.max(0, lengthSteps - 0.25), 0).toFixed(2)),
+            durationSteps: Number(clampNum(item.durationSteps, 0.25, lengthSteps, 1).toFixed(2)),
+            velocity: Number(clampNum(item.velocity, 0.1, 1, 0.8).toFixed(2)),
+          };
+        });
+        if (notes.length > 0) {
+          const summary = String(args.summary || `${notes.length} notas em ${targetName}`).slice(0, 120);
+          collectedActions.push({
+            type: 'compose_notes',
+            summary,
+            channelName: targetName,
+            notes,
+            label: `${targetName}: ${notes.length} notas`,
+          });
+          toolsUsed.push('compose_notes');
+          return { status: 'prepared', channelName: targetName, noteCount: notes.length };
+        }
+      }
+      return { status: 'ignored', reason: 'invalid_parameters' };
+    };
+
+    type NonStreamInteraction = {
+      steps?: Array<Record<string, unknown>>;
+      output_text?: string;
+    };
 
     try {
-      const interaction = await ai.interactions.create({
+      const generationConfig =
+        thinkingLevel === 'minimal'
+          ? { thinking_level: thinkingLevel }
+          : { thinking_level: thinkingLevel, thinking_summaries: 'auto' };
+
+      const firstParams = {
         model: 'gemini-helium',
-        input: inputPrompt,
+        input: userContentBlocks,
         system_instruction: systemInstruction,
-        generation_config: { thinking_level: 'minimal' },
+        generation_config: generationConfig,
+        ...(tools.length > 0 ? { tools } : {}),
         store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              reply: {
-                type: 'string',
-                description: 'Resposta clara e objetiva em português do Brasil.',
-              },
-              actionType: {
-                type: 'string',
-                enum: ['none', 'set_bpm', 'set_swing', 'add_channel', 'compose_notes'],
-              },
-              actionLabel: {
-                type: 'string',
-                description: 'Texto curto para o botão de aplicar a ação (ex: Ajustar BPM para 140).',
-              },
-              bpm: { type: 'number' },
-              swing: { type: 'number' },
-              channelName: { type: 'string' },
-              channelKind: {
-                type: 'string',
-                enum: [
-                  'drum_kick',
-                  'drum_snare',
-                  'drum_hihat',
-                  'drum_clap',
-                  'synth_bass',
-                  'synth_lead',
-                  'synth_pad',
-                ],
-              },
-              summary: { type: 'string' },
-              notes: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    midi: { type: 'integer' },
-                    startStep: { type: 'number' },
-                    durationSteps: { type: 'number' },
-                    velocity: { type: 'number' },
-                  },
-                  required: ['midi', 'startStep', 'durationSteps', 'velocity'],
-                },
-              },
-            },
-            required: ['reply', 'actionType'],
-          },
-        },
-      });
+      } as unknown as Parameters<typeof ai.interactions.create>[0];
 
-      const rawText = interaction.output_text?.trim() || '{}';
-      const parsed = JSON.parse(rawText) as {
-        reply?: string;
-        actionType?: string;
-        actionLabel?: string;
-        bpm?: number;
-        swing?: number;
-        channelName?: string;
-        channelKind?: string;
-        summary?: string;
-        notes?: Array<{ midi: number; startStep: number; durationSteps: number; velocity: number }>;
-      };
+      const interaction1 = (await ai.interactions.create(firstParams)) as unknown as NonStreamInteraction;
+      collectThinkingAndSources(interaction1, thoughts, sourcesByUrl, toolsUsed);
 
-      const reply = String(parsed.reply || '').trim().slice(0, 3500);
+      const functionCalls = (interaction1.steps ?? []).filter(
+        (step) => step.type === 'function_call' && typeof step.id === 'string' && typeof step.name === 'string'
+      );
+
+      let finalInteraction: NonStreamInteraction = interaction1;
+
+      if (functionCalls.length > 0) {
+        const resultSteps = functionCalls.map((call) => {
+          const args = (call.arguments && typeof call.arguments === 'object' ? call.arguments : {}) as Record<string, unknown>;
+          const output = executeToolCall(String(call.name), args);
+          return {
+            type: 'function_result' as const,
+            call_id: String(call.id),
+            name: String(call.name),
+            result: JSON.stringify(output),
+          };
+        });
+
+        const secondParams = {
+          model: 'gemini-helium',
+          input: [
+            { type: 'user_input', content: userContentBlocks },
+            ...(interaction1.steps ?? []),
+            ...resultSteps,
+          ],
+          system_instruction: systemInstruction,
+          generation_config: generationConfig,
+          ...(tools.length > 0 ? { tools } : {}),
+          store: false,
+        } as unknown as Parameters<typeof ai.interactions.create>[0];
+
+        finalInteraction = (await ai.interactions.create(secondParams)) as unknown as NonStreamInteraction;
+        collectThinkingAndSources(finalInteraction, thoughts, sourcesByUrl, toolsUsed);
+      }
+
+      if (sourcesByUrl.size > 0 && useWebSearch && !toolsUsed.includes('google_search')) {
+        toolsUsed.push('google_search');
+      }
+
+      const reply =
+        finalInteraction.output_text?.trim().slice(0, 3800) ||
+        (collectedActions.length > 0
+          ? `Preparei ${collectedActions.length} alteração(ões) no seu projeto. Clique em aplicar abaixo!`
+          : '');
+
       if (!reply) {
         res.status(502).json({ error: 'O AI Agent não retornou uma resposta válida. Tente novamente.' });
         return;
       }
 
-      let action: Record<string, unknown> | undefined;
-      if (parsed.actionType === 'set_bpm' && Number.isFinite(Number(parsed.bpm))) {
-        const nextBpm = Math.round(clampNum(parsed.bpm, 40, 240, bpm));
-        action = {
-          type: 'set_bpm',
-          bpm: nextBpm,
-          label: String(parsed.actionLabel || `Ajustar BPM para ${nextBpm}`).slice(0, 80),
-        };
-      } else if (parsed.actionType === 'set_swing' && Number.isFinite(Number(parsed.swing))) {
-        const nextSwing = Number(clampNum(parsed.swing, 0, 0.65, swing).toFixed(2));
-        const pct = Math.round((nextSwing / 0.65) * 100);
-        action = {
-          type: 'set_swing',
-          swing: nextSwing,
-          label: String(parsed.actionLabel || `Ajustar Swing para ${pct}%`).slice(0, 80),
-        };
-      } else if (parsed.actionType === 'add_channel' && parsed.channelName) {
-        const kind = parsed.channelKind && allowedKinds.has(parsed.channelKind)
-          ? parsed.channelKind
-          : 'synth_lead';
-        const name = String(parsed.channelName).trim().slice(0, 32) || 'Novo Canal';
-        action = {
-          type: 'add_channel',
-          name,
-          kind,
-          label: String(parsed.actionLabel || `Adicionar canal "${name}"`).slice(0, 80),
-        };
-      } else if (parsed.actionType === 'compose_notes' && Array.isArray(parsed.notes)) {
-        const notes = parsed.notes.slice(0, 96).map((n) => ({
-          midi: Math.round(clampNum(n.midi, 24, 96, 60)),
-          startStep: Number(clampNum(n.startStep, 0, Math.max(0, lengthSteps - 0.25), 0).toFixed(2)),
-          durationSteps: Number(clampNum(n.durationSteps, 0.25, lengthSteps, 1).toFixed(2)),
-          velocity: Number(clampNum(n.velocity, 0.1, 1, 0.8).toFixed(2)),
-        }));
-        if (notes.length > 0) {
-          action = {
-            type: 'compose_notes',
-            summary: String(parsed.summary || `${notes.length} notas para ${selectedChannelName}`).slice(0, 120),
-            notes,
-            label: String(parsed.actionLabel || `Inserir ${notes.length} notas em ${selectedChannelName}`).slice(0, 80),
-          };
-        }
-      }
+      const uniqueTools = Array.from(new Set(toolsUsed));
+      const thinkingText = thoughts.join('\n\n').slice(0, 1200);
+      const sources = Array.from(sourcesByUrl.values()).slice(0, 8);
 
       res.json({
         reply,
-        ...(action ? { action } : {}),
+        ...(thinkingText ? { thinking: thinkingText } : {}),
+        ...(uniqueTools.length > 0 ? { toolsUsed: uniqueTools } : {}),
+        ...(sources.length > 0 ? { sources } : {}),
+        ...(collectedActions.length > 0 ? { actions: collectedActions } : {}),
       });
     } catch (err) {
       const mapped = extractGeminiError(err);
