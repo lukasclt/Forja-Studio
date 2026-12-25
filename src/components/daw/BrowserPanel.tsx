@@ -1,24 +1,32 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronRight,
+  Download,
+  FilePlus2,
+  FileUp,
   Folder,
   Music2,
+  Pencil,
   Plus,
   Search,
   Sparkles,
   Trash2,
   Upload,
   Volume2,
+  X,
 } from 'lucide-react';
 import { useDawStore } from '../../store/useDawStore';
 import type { AudioAsset, SavedProjectSummary } from '../../types/daw';
 import type { StudioAudioEngine } from '../../audio/engine';
 import { makeId } from '../../utils/music';
+import { parseProjectFile, triggerProjectJsonDownload } from '../../utils/projectFile';
 import {
   deleteSavedProject,
   listSavedProjects,
   loadProjectById,
+  renameSavedProject,
   uploadAudioToSupabaseIfAvailable,
 } from '../../lib/supabase/client';
 
@@ -29,13 +37,17 @@ interface BrowserPanelProps {
 export const BrowserPanel: React.FC<BrowserPanelProps> = ({ engineRef }) => {
   const assets = useDawStore((s) => s.assets);
   const project = useDawStore((s) => s.project);
+  const projectsVersion = useDawStore((s) => s.projectsVersion);
   const addAsset = useDawStore((s) => s.addAsset);
   const removeAsset = useDawStore((s) => s.removeAsset);
   const addChannel = useDawStore((s) => s.addChannel);
   const addPlaylistClip = useDawStore((s) => s.addPlaylistClip);
   const setActiveView = useDawStore((s) => s.setActiveView);
   const setToast = useDawStore((s) => s.setToast);
+  const setProjectTitle = useDawStore((s) => s.setProjectTitle);
   const loadProject = useDawStore((s) => s.loadProject);
+  const resetProject = useDawStore((s) => s.resetProject);
+  const bumpProjectsVersion = useDawStore((s) => s.bumpProjectsVersion);
 
   const [query, setQuery] = useState('');
   const [openFolders, setOpenFolders] = useState<Record<string, boolean>>({
@@ -47,7 +59,10 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ engineRef }) => {
   const [dragActive, setDragActive] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [savedProjects, setSavedProjects] = useState<SavedProjectSummary[]>([]);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const projectImportRef = useRef<HTMLInputElement | null>(null);
 
   const refreshProjects = async () => {
     const rows = await listSavedProjects();
@@ -56,7 +71,7 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ engineRef }) => {
 
   useEffect(() => {
     void refreshProjects();
-  }, [project.projectId]);
+  }, [project.projectId, projectsVersion]);
 
   const toggleFolder = (key: string) =>
     setOpenFolders((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -126,6 +141,43 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ engineRef }) => {
         'success'
       );
       window.setTimeout(() => setUploadProgress(null), 500);
+    }
+  };
+
+  const handleImportProjectFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseProjectFile(text);
+      if (!parsed.ok) {
+        setToast(parsed.error, 'error');
+        return;
+      }
+      loadProject(parsed.project, { dirty: true });
+      setActiveView('rack');
+      setToast(`Projeto "${parsed.project.title}" importado. Clique em Salvar para guardar.`, 'success');
+    } catch {
+      setToast('Não foi possível ler o arquivo de projeto.', 'error');
+    }
+  };
+
+  const commitRename = async (id: string) => {
+    const clean = editingTitle.trim();
+    if (!clean) {
+      setEditingId(null);
+      return;
+    }
+    const ok = await renameSavedProject(id, clean);
+    setEditingId(null);
+    if (ok) {
+      if (project.projectId === id) {
+        setProjectTitle(clean);
+      }
+      bumpProjectsVersion();
+      await refreshProjects();
+      setToast(`Projeto renomeado para "${clean}".`, 'success');
+    } else {
+      setToast('Não foi possível renomear o projeto.', 'error');
     }
   };
 
@@ -255,6 +307,10 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ engineRef }) => {
     </div>
   );
 
+  const visibleProjects = savedProjects.filter((p) =>
+    p.title.toLowerCase().includes(query.trim().toLowerCase())
+  );
+
   return (
     <aside
       aria-label="Navegador de biblioteca"
@@ -292,6 +348,16 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ engineRef }) => {
           className="hidden"
           onChange={(e) => {
             void handleFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={projectImportRef}
+          type="file"
+          accept=".json,.forja.json,application/json"
+          className="hidden"
+          onChange={(e) => {
+            void handleImportProjectFile(e.target.files?.[0]);
             e.target.value = '';
           }}
         />
@@ -405,47 +471,163 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ engineRef }) => {
             </span>
           </button>
           {openFolders.projects && (
-            <div className="mt-0.5 space-y-0.5 pl-2">
-              {savedProjects.length === 0 ? (
+            <div className="mt-1 space-y-1 pl-2">
+              {/* Quick project actions: New empty / Import / Export current */}
+              <div className="grid grid-cols-3 gap-1 px-1 pb-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetProject();
+                    setActiveView('rack');
+                    setToast('Novo projeto vazio iniciado.', 'info');
+                  }}
+                  title="Criar novo projeto vazio"
+                  className="flex items-center justify-center gap-1 rounded border border-[#2c333e] bg-[#1a1f26] py-1 text-[10px] font-medium text-[#cfd6df] hover:border-amber-500/50 hover:text-amber-300"
+                >
+                  <FilePlus2 className="h-3 w-3" />
+                  <span>Novo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => projectImportRef.current?.click()}
+                  title="Importar projeto (.forja.json)"
+                  className="flex items-center justify-center gap-1 rounded border border-[#2c333e] bg-[#1a1f26] py-1 text-[10px] font-medium text-[#cfd6df] hover:border-sky-500/50 hover:text-sky-300"
+                >
+                  <FileUp className="h-3 w-3" />
+                  <span>Abrir</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const name = triggerProjectJsonDownload(project);
+                    setToast(`Exportado: ${name}`, 'success');
+                  }}
+                  title="Exportar projeto atual (.forja.json)"
+                  className="flex items-center justify-center gap-1 rounded border border-[#2c333e] bg-[#1a1f26] py-1 text-[10px] font-medium text-[#cfd6df] hover:border-emerald-500/50 hover:text-emerald-300"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>JSON</span>
+                </button>
+              </div>
+
+              {visibleProjects.length === 0 ? (
                 <p className="px-2 py-1 text-[11px] text-[#646f80]">Salve sua sessão para reabrir depois.</p>
               ) : (
-                savedProjects
-                  .filter((p) => p.title.toLowerCase().includes(query.trim().toLowerCase()))
-                  .map((p) => (
+                visibleProjects.map((p) => {
+                  const isActive = project.projectId === p.id;
+                  const isEditing = editingId === p.id;
+
+                  return (
                     <div
                       key={p.id}
-                      className="group flex items-center justify-between gap-1 rounded px-2 py-1.5 text-xs hover:bg-[#232830]"
+                      className={`group flex items-center justify-between gap-1 rounded px-2 py-1.5 text-xs transition-colors ${
+                        isActive ? 'bg-amber-500/10 ring-1 ring-amber-500/35' : 'hover:bg-[#232830]'
+                      }`}
                     >
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const loaded = await loadProjectById(p.id);
-                          if (loaded) {
-                            loadProject(loaded);
-                            setToast(`Projeto "${loaded.title}" carregado.`, 'success');
-                          }
-                        }}
-                        className="min-w-0 flex-1 text-left"
-                      >
-                        <div className="truncate text-[#d1d7e0] group-hover:text-amber-300">{p.title}</div>
-                        <div className="font-mono text-[10px] text-[#6e7989] tabular-nums">
-                          {p.bpm} BPM · {p.storage === 'supabase' ? 'Nuvem' : 'Local'}
+                      {isEditing ? (
+                        <div className="flex flex-1 items-center gap-1">
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingTitle}
+                            onChange={(e) => setEditingTitle(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void commitRename(p.id);
+                              if (e.key === 'Escape') setEditingId(null);
+                            }}
+                            aria-label="Novo nome do projeto"
+                            className="min-w-0 flex-1 rounded border border-amber-500/60 bg-[#111315] px-1.5 py-0.5 text-[11px] text-white outline-none"
+                          />
+                          <button
+                            type="button"
+                            aria-label="Confirmar nome"
+                            onClick={() => void commitRename(p.id)}
+                            className="rounded p-0.5 text-emerald-400 hover:bg-emerald-500/20"
+                          >
+                            <Check className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Cancelar renomeação"
+                            onClick={() => setEditingId(null)}
+                            className="rounded p-0.5 text-[#8e98a8] hover:bg-[#323a46]"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
                         </div>
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Excluir projeto ${p.title}`}
-                        onClick={async () => {
-                          await deleteSavedProject(p.id);
-                          await refreshProjects();
-                          setToast(`Projeto "${p.title}" removido.`, 'info');
-                        }}
-                        className="rounded p-0.5 text-[#6e7989] hover:bg-red-500/20 hover:text-red-400"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const loaded = await loadProjectById(p.id);
+                              if (loaded) {
+                                loadProject(loaded);
+                                setToast(`Projeto "${loaded.title}" aberto para edição.`, 'success');
+                              }
+                            }}
+                            className="min-w-0 flex-1 text-left"
+                            title="Clique para abrir e editar"
+                          >
+                            <div
+                              className={`truncate ${
+                                isActive ? 'text-amber-300 font-medium' : 'text-[#d1d7e0] group-hover:text-amber-300'
+                              }`}
+                            >
+                              {p.title}
+                            </div>
+                            <div className="font-mono text-[10px] text-[#6e7989] tabular-nums">
+                              {p.bpm} BPM · {p.storage === 'supabase' ? 'Nuvem' : 'Local'}
+                            </div>
+                          </button>
+                          <div className="flex shrink-0 items-center gap-0.5 opacity-80 group-hover:opacity-100">
+                            <button
+                              type="button"
+                              aria-label={`Renomear projeto ${p.title}`}
+                              title="Renomear"
+                              onClick={() => {
+                                setEditingId(p.id);
+                                setEditingTitle(p.title);
+                              }}
+                              className="rounded p-0.5 text-[#7c8798] hover:bg-[#323a46] hover:text-amber-300"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Exportar projeto ${p.title}`}
+                              title="Exportar .forja.json"
+                              onClick={async () => {
+                                const data = isActive ? project : await loadProjectById(p.id);
+                                if (data) {
+                                  const name = triggerProjectJsonDownload(data);
+                                  setToast(`Exportado: ${name}`, 'success');
+                                }
+                              }}
+                              className="rounded p-0.5 text-[#7c8798] hover:bg-[#323a46] hover:text-emerald-300"
+                            >
+                              <Download className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Excluir projeto ${p.title}`}
+                              title="Excluir"
+                              onClick={async () => {
+                                await deleteSavedProject(p.id);
+                                bumpProjectsVersion();
+                                await refreshProjects();
+                                setToast(`Projeto "${p.title}" removido.`, 'info');
+                              }}
+                              className="rounded p-0.5 text-[#6e7989] hover:bg-red-500/20 hover:text-red-400"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </div>
-                  ))
+                  );
+                })
               )}
             </div>
           )}

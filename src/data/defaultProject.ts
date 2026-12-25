@@ -112,6 +112,49 @@ export const BUILTIN_ASSETS: AudioAsset[] = [
   },
 ];
 
+export function createEmptyProject(): ProjectState {
+  const base = createDefaultProject();
+  const emptySteps: Record<string, number[]> = {};
+  const emptyNotes: Record<string, []> = {};
+  for (const ch of base.channels) {
+    emptySteps[ch.id] = Array(16).fill(0);
+    emptyNotes[ch.id] = [];
+  }
+
+  return {
+    projectId: null,
+    title: 'Novo Projeto',
+    bpm: 120,
+    timeSignature: { numerator: 4, denominator: 4 },
+    swing: 0,
+    channels: base.channels.map((ch) => ({ ...ch, mute: false, solo: false })),
+    patterns: [
+      {
+        id: 'pat_1',
+        name: 'Pattern 1',
+        color: '#f59e0b',
+        lengthSteps: 16,
+        steps: emptySteps,
+        notes: emptyNotes,
+      },
+    ],
+    playlistTracks: [
+      { id: 'trk_1', name: 'Track 1', color: '#f59e0b', mute: false, solo: false },
+      { id: 'trk_2', name: 'Track 2', color: '#0284c7', mute: false, solo: false },
+      { id: 'trk_3', name: 'Track 3', color: '#7c3aed', mute: false, solo: false },
+      { id: 'trk_4', name: 'Track 4', color: '#0d9488', mute: false, solo: false },
+    ],
+    playlistClips: [],
+    mixer: createDefaultMixer().map((m) => ({
+      ...m,
+      eq: { ...m.eq, enabled: false, lowGain: 0, midGain: 0, highGain: 0 },
+      filter: { ...m.filter, enabled: false },
+      delay: { ...m.delay, enabled: false },
+      reverb: { ...m.reverb, enabled: false },
+    })),
+  };
+}
+
 export function createDefaultProject(): ProjectState {
   return {
     projectId: null,

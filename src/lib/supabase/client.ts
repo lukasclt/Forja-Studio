@@ -176,6 +176,45 @@ export async function deleteSavedProject(id: string): Promise<void> {
   writeLocalProjects(local);
 }
 
+export async function renameSavedProject(id: string, title: string): Promise<boolean> {
+  const cleanTitle = title.trim().slice(0, 80);
+  if (!cleanTitle) return false;
+
+  if (!id.startsWith('local_')) {
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      const { data, error } = await supabase
+        .from('projects')
+        .select('state_json')
+        .eq('id', id)
+        .single();
+      if (error || !data) return false;
+      const nextState = {
+        ...(data.state_json as ProjectState),
+        projectId: id,
+        title: cleanTitle,
+      };
+      const { error: updErr } = await supabase
+        .from('projects')
+        .update({ title: cleanTitle, state_json: nextState })
+        .eq('id', id);
+      return !updErr;
+    }
+  }
+
+  const local = readLocalProjects();
+  const found = local[id];
+  if (!found) return false;
+  local[id] = {
+    ...found,
+    projectId: id,
+    title: cleanTitle,
+    updatedAt: new Date().toISOString(),
+  };
+  writeLocalProjects(local);
+  return true;
+}
+
 export async function uploadAudioToSupabaseIfAvailable(
   file: Blob,
   fileName: string,

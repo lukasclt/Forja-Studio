@@ -32,7 +32,6 @@ export default function App() {
   const setIsPlaying = useDawStore((s) => s.setIsPlaying);
   const setActiveView = useDawStore((s) => s.setActiveView);
   const setDirty = useDawStore((s) => s.setDirty);
-  const loadProject = useDawStore((s) => s.loadProject);
 
   const engineRef = useRef<StudioAudioEngine | null>(null);
   const playheadRef = useRef(0);
@@ -121,9 +120,10 @@ export default function App() {
       const current = useDawStore.getState().project;
       const result = await saveProjectToCloudOrLocal(current);
       if (current.projectId !== result.id) {
-        loadProject({ ...current, projectId: result.id });
+        useDawStore.getState().loadProject({ ...current, projectId: result.id });
       }
       setDirty(false);
+      useDawStore.getState().bumpProjectsVersion();
       setToast(
         result.storage === 'supabase'
           ? 'Projeto salvo na nuvem Supabase.'
@@ -135,7 +135,7 @@ export default function App() {
     } finally {
       setIsSaving(false);
     }
-  }, [loadProject, setDirty, setToast]);
+  }, [setDirty, setToast]);
 
   const handleExportWav = useCallback(async () => {
     const engine = engineRef.current;

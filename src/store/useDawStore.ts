@@ -18,7 +18,7 @@ import type {
   TransportMode,
   WorkspaceView,
 } from '../types/daw';
-import { BUILTIN_ASSETS, createDefaultProject } from '../data/defaultProject';
+import { BUILTIN_ASSETS, createDefaultProject, createEmptyProject } from '../data/defaultProject';
 import { clamp, makeId, normalizeNotes, splitClipRange } from '../utils/music';
 
 interface DawUiState {
@@ -44,6 +44,7 @@ interface DawUiState {
   clipboard: ClipboardData | null;
   assets: AudioAsset[];
   dirty: boolean;
+  projectsVersion: number;
   toast: { message: string; kind: 'info' | 'success' | 'error' } | null;
 }
 
@@ -127,7 +128,9 @@ export interface DawStore extends DawUiState {
   // Assets & Projects
   addAsset: (asset: AudioAsset) => void;
   removeAsset: (id: string) => void;
-  loadProject: (project: ProjectState) => void;
+  bumpProjectsVersion: () => void;
+  loadProject: (project: ProjectState, opts?: { dirty?: boolean }) => void;
+  loadDemoProject: () => void;
   resetProject: () => void;
 }
 
@@ -177,6 +180,7 @@ export const useDawStore = create<DawStore>()(
       clipboard: null,
       assets: BUILTIN_ASSETS,
       dirty: false,
+      projectsVersion: 0,
       toast: null,
 
       setActiveView: (view) => set({ activeView: view }),
@@ -796,26 +800,47 @@ export const useDawStore = create<DawStore>()(
           assets: s.assets.filter((a) => a.id !== id),
         })),
 
-      loadProject: (project) =>
+      bumpProjectsVersion: () =>
+        set((s) => ({ projectsVersion: s.projectsVersion + 1 })),
+
+      loadProject: (project, opts) => {
         set({
           project,
           activePatternId: project.patterns[0]?.id ?? 'pat_1',
           selectedChannelId: project.channels[0]?.id ?? '',
           selectedNoteIds: [],
           selectedClipIds: [],
-          dirty: false,
-        }),
+          dirty: opts?.dirty ?? false,
+        });
+        if (!opts?.dirty) {
+          useDawStore.temporal.getState().clear();
+        }
+      },
 
-      resetProject: () => {
+      loadDemoProject: () => {
         const fresh = createDefaultProject();
         set({
           project: fresh,
           activePatternId: fresh.patterns[0].id,
-          selectedChannelId: fresh.channels[4].id,
+          selectedChannelId: fresh.channels[4]?.id ?? fresh.channels[0].id,
           selectedNoteIds: [],
           selectedClipIds: [],
           dirty: false,
         });
+        useDawStore.temporal.getState().clear();
+      },
+
+      resetProject: () => {
+        const empty = createEmptyProject();
+        set({
+          project: empty,
+          activePatternId: empty.patterns[0].id,
+          selectedChannelId: empty.channels[0]?.id ?? '',
+          selectedNoteIds: [],
+          selectedClipIds: [],
+          dirty: false,
+        });
+        useDawStore.temporal.getState().clear();
       },
     }),
     {
