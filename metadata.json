@@ -1,0 +1,6 @@
+{
+  "name": "Forja Studio",
+  "description": "Digital Audio Workstation (DAW) inspirada no FL Studio com sintetizadores Web Audio, sequenciador, Piano Roll, Playlist, Mixer, nuvem Supabase e assistente musical com IA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
