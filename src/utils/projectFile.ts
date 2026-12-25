@@ -49,7 +49,8 @@ export function serializeProjectFile(project: ProjectState): string {
 }
 
 export function parseProjectFile(
-  rawJson: string
+  rawJson: string,
+  opts?: { preserveProjectId?: boolean }
 ): { ok: true; project: ProjectState } | { ok: false; error: string } {
   let parsed: unknown;
   try {
@@ -135,7 +136,10 @@ export function parseProjectFile(
 
   const project: ProjectState = {
     // Clear projectId on import so saving doesn't accidentally overwrite an existing cloud project
-    projectId: null,
+    projectId:
+      opts?.preserveProjectId && typeof obj.projectId === 'string' && obj.projectId
+        ? obj.projectId
+        : null,
     title:
       typeof obj.title === 'string' && obj.title.trim()
         ? obj.title.trim().slice(0, 80)

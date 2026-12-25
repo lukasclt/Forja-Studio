@@ -32,6 +32,12 @@ test('serializeProjectFile strips volatile blob URLs and round-trips cleanly', (
   assert.equal(parsed.project.bpm, 142);
   assert.equal(parsed.project.channels.length, empty.channels.length);
   assert.equal(parsed.project.patterns.length, 1);
+
+  const restored = parseProjectFile(serialized, { preserveProjectId: true });
+  assert.equal(restored.ok, true);
+  if (restored.ok) {
+    assert.equal(restored.project.projectId, 'cloud_123');
+  }
 });
 
 test('parseProjectFile rejects malformed JSON and missing channels/patterns', () => {

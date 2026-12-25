@@ -20,6 +20,7 @@ import type {
 } from '../types/daw';
 import { BUILTIN_ASSETS, createDefaultProject, createEmptyProject } from '../data/defaultProject';
 import { clamp, makeId, normalizeNotes, splitClipRange } from '../utils/music';
+import { parseProjectFile, serializeProjectFile } from '../utils/projectFile';
 
 interface DawUiState {
   activeView: WorkspaceView;
@@ -145,7 +146,84 @@ const CHANNEL_COLORS = [
   '#65a30d',
 ];
 
-const initialProject = createDefaultProject();
+const ACTIVE_SESSION_KEY = 'forja_studio_active_session_v1';
+const VALID_VIEWS: ReadonlySet<WorkspaceView> = new Set(['playlist', 'rack', 'pianoroll', 'mixer']);
+
+interface PersistedSession {
+  project: ProjectState;
+  activePatternId: string;
+  selectedChannelId: string;
+  activeView: WorkspaceView;
+  dirty: boolean;
+}
+
+function loadActiveSession(): PersistedSession | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedSession> & { project?: unknown };
+    if (!parsed || typeof parsed !== 'object' || !parsed.project) return null;
+    const validated = parseProjectFile(JSON.stringify(parsed.project), {
+      preserveProjectId: true,
+    });
+    if (!validated.ok) return null;
+    const project = validated.project;
+    const activePatternId = project.patterns.some((p) => p.id === parsed.activePatternId)
+      ? (parsed.activePatternId as string)
+      : project.patterns[0].id;
+    const selectedChannelId = project.channels.some((c) => c.id === parsed.selectedChannelId)
+      ? (parsed.selectedChannelId as string)
+      : project.channels[0]?.id ?? '';
+    const activeView: WorkspaceView =
+      typeof parsed.activeView === 'string' && VALID_VIEWS.has(parsed.activeView as WorkspaceView)
+        ? (parsed.activeView as WorkspaceView)
+        : 'rack';
+    return {
+      project,
+      activePatternId,
+      selectedChannelId,
+      activeView,
+      dirty: Boolean(parsed.dirty),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function persistActiveSession(state: {
+  project: ProjectState;
+  activePatternId: string;
+  selectedChannelId: string;
+  activeView: WorkspaceView;
+  dirty: boolean;
+}): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const envelope = JSON.parse(serializeProjectFile(state.project)) as { project: ProjectState };
+    const payload: PersistedSession = {
+      project: envelope.project,
+      activePatternId: state.activePatternId,
+      selectedChannelId: state.selectedChannelId,
+      activeView: state.activeView,
+      dirty: state.dirty,
+    };
+    window.localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+const restoredSession = loadActiveSession();
+const initialProject = restoredSession?.project ?? createDefaultProject();
+const initialPatternId = restoredSession?.activePatternId ?? initialProject.patterns[0].id;
+const initialChannelId =
+  restoredSession?.selectedChannelId ??
+  initialProject.channels[4]?.id ??
+  initialProject.channels[0]?.id ??
+  '';
+const initialActiveView: WorkspaceView = restoredSession?.activeView ?? 'rack';
+const initialDirty = restoredSession?.dirty ?? false;
 
 function resizeSteps(arr: number[] | undefined, length: number): number[] {
   const base = arr ? arr.slice(0, length) : [];
@@ -158,12 +236,12 @@ export const useDawStore = create<DawStore>()(
     (set, get) => ({
       project: initialProject,
 
-      activeView: 'rack',
+      activeView: initialActiveView,
       browserOpen: typeof window === 'undefined' ? true : window.innerWidth >= 768,
       aiDrawerOpen: false,
       authModalOpen: false,
-      activePatternId: initialProject.patterns[0].id,
-      selectedChannelId: initialProject.channels[4].id, // Baixo 808 ready for Piano Roll
+      activePatternId: initialPatternId,
+      selectedChannelId: initialChannelId,
       selectedMixerInsert: 0,
       transportMode: 'pattern',
       isPlaying: false,
@@ -179,7 +257,7 @@ export const useDawStore = create<DawStore>()(
       selectedClipIds: [],
       clipboard: null,
       assets: BUILTIN_ASSETS,
-      dirty: false,
+      dirty: initialDirty,
       projectsVersion: 0,
       toast: null,
 
@@ -804,13 +882,23 @@ export const useDawStore = create<DawStore>()(
         set((s) => ({ projectsVersion: s.projectsVersion + 1 })),
 
       loadProject: (project, opts) => {
+        const nextPatternId = project.patterns[0]?.id ?? 'pat_1';
+        const nextChannelId = project.channels[0]?.id ?? '';
+        const nextDirty = opts?.dirty ?? false;
         set({
           project,
-          activePatternId: project.patterns[0]?.id ?? 'pat_1',
-          selectedChannelId: project.channels[0]?.id ?? '',
+          activePatternId: nextPatternId,
+          selectedChannelId: nextChannelId,
           selectedNoteIds: [],
           selectedClipIds: [],
-          dirty: opts?.dirty ?? false,
+          dirty: nextDirty,
+        });
+        persistActiveSession({
+          project,
+          activePatternId: nextPatternId,
+          selectedChannelId: nextChannelId,
+          activeView: get().activeView,
+          dirty: nextDirty,
         });
         if (!opts?.dirty) {
           useDawStore.temporal.getState().clear();
@@ -819,12 +907,21 @@ export const useDawStore = create<DawStore>()(
 
       loadDemoProject: () => {
         const fresh = createDefaultProject();
+        const nextPatternId = fresh.patterns[0].id;
+        const nextChannelId = fresh.channels[4]?.id ?? fresh.channels[0].id;
         set({
           project: fresh,
-          activePatternId: fresh.patterns[0].id,
-          selectedChannelId: fresh.channels[4]?.id ?? fresh.channels[0].id,
+          activePatternId: nextPatternId,
+          selectedChannelId: nextChannelId,
           selectedNoteIds: [],
           selectedClipIds: [],
+          dirty: false,
+        });
+        persistActiveSession({
+          project: fresh,
+          activePatternId: nextPatternId,
+          selectedChannelId: nextChannelId,
+          activeView: get().activeView,
           dirty: false,
         });
         useDawStore.temporal.getState().clear();
@@ -832,12 +929,21 @@ export const useDawStore = create<DawStore>()(
 
       resetProject: () => {
         const empty = createEmptyProject();
+        const nextPatternId = empty.patterns[0].id;
+        const nextChannelId = empty.channels[0]?.id ?? '';
         set({
           project: empty,
-          activePatternId: empty.patterns[0].id,
-          selectedChannelId: empty.channels[0]?.id ?? '',
+          activePatternId: nextPatternId,
+          selectedChannelId: nextChannelId,
           selectedNoteIds: [],
           selectedClipIds: [],
+          dirty: false,
+        });
+        persistActiveSession({
+          project: empty,
+          activePatternId: nextPatternId,
+          selectedChannelId: nextChannelId,
+          activeView: get().activeView,
           dirty: false,
         });
         useDawStore.temporal.getState().clear();
@@ -850,3 +956,50 @@ export const useDawStore = create<DawStore>()(
     }
   )
 );
+
+if (typeof window !== 'undefined') {
+  let persistTimer: number | null = null;
+  let lastSnapshot = {
+    project: useDawStore.getState().project,
+    activePatternId: useDawStore.getState().activePatternId,
+    selectedChannelId: useDawStore.getState().selectedChannelId,
+    activeView: useDawStore.getState().activeView,
+    dirty: useDawStore.getState().dirty,
+  };
+
+  useDawStore.subscribe((state) => {
+    if (
+      state.project === lastSnapshot.project &&
+      state.activePatternId === lastSnapshot.activePatternId &&
+      state.selectedChannelId === lastSnapshot.selectedChannelId &&
+      state.activeView === lastSnapshot.activeView &&
+      state.dirty === lastSnapshot.dirty
+    ) {
+      return;
+    }
+    lastSnapshot = {
+      project: state.project,
+      activePatternId: state.activePatternId,
+      selectedChannelId: state.selectedChannelId,
+      activeView: state.activeView,
+      dirty: state.dirty,
+    };
+    if (persistTimer !== null) {
+      window.clearTimeout(persistTimer);
+    }
+    persistTimer = window.setTimeout(() => {
+      persistTimer = null;
+      persistActiveSession(useDawStore.getState());
+    }, 200);
+  });
+
+  const flushSession = () => {
+    if (persistTimer !== null) {
+      window.clearTimeout(persistTimer);
+      persistTimer = null;
+      persistActiveSession(useDawStore.getState());
+    }
+  };
+  window.addEventListener('pagehide', flushSession);
+  window.addEventListener('beforeunload', flushSession);
+}
