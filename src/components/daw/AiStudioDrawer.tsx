@@ -60,6 +60,34 @@ const MUSIC_PRESETS = [
   'Arpejo synthwave retro anos 80 enérgico',
 ];
 
+async function parseApiResponse(res: Response): Promise<{ ok: boolean; status: number; data: Record<string, unknown>; error?: string }> {
+  const raw = await res.text();
+  let parsed: Record<string, unknown> = {};
+  if (raw) {
+    try {
+      const json = JSON.parse(raw);
+      if (json && typeof json === 'object') parsed = json as Record<string, unknown>;
+    } catch {
+      const snippet = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+      return {
+        ok: false,
+        status: res.status,
+        data: {},
+        error: snippet
+          ? `Erro do servidor (${res.status}): ${snippet}`
+          : `O servidor respondeu com erro (${res.status}).`,
+      };
+    }
+  }
+  if (!res.ok) {
+    const msg = typeof parsed.error === 'string' && parsed.error.trim()
+      ? parsed.error.trim()
+      : `Erro do servidor (${res.status}).`;
+    return { ok: false, status: res.status, data: parsed, error: msg };
+  }
+  return { ok: true, status: res.status, data: parsed };
+}
+
 export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => {
   const aiDrawerOpen = useDawStore((s) => s.aiDrawerOpen);
   const setAiDrawerOpen = useDawStore((s) => s.setAiDrawerOpen);
@@ -288,11 +316,15 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
     setChatError(null);
     setChatLoading(true);
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 45_000);
+
     try {
       const authHeader = await getAuthHeader();
       const res = await fetch('/api/ai/agent-chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeader },
+        signal: controller.signal,
         body: JSON.stringify({
           messages: nextHistory.slice(-16).map((m) => ({
             role: m.role,
@@ -311,12 +343,13 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
           },
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setChatError(data.error || 'Falha ao conversar com o AI Agent.');
+      const result = await parseApiResponse(res);
+      if (!result.ok) {
+        setChatError(result.error || 'Falha ao conversar com o AI Agent.');
         return;
       }
 
+      const data = result.data;
       const validatedAction = validateAgentAction(data.action);
       const replyMsg: AgentMessage = {
         id: makeId('msg'),
@@ -338,9 +371,14 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
             : c
         ),
       }));
-    } catch {
-      setChatError('Não foi possível conectar ao servidor do AI Agent.');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setChatError('A resposta do AI Agent demorou demais. Tente novamente.');
+      } else {
+        setChatError('Não foi possível conectar ao servidor do AI Agent.');
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setChatLoading(false);
     }
   };
@@ -373,13 +411,18 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
           musicalKey: musicalKey.trim(),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setErrorMsg(data.error || 'Falha ao compor notas.');
+      const result = await parseApiResponse(res);
+      if (!result.ok) {
+        setErrorMsg(result.error || 'Falha ao compor notas.');
         return;
       }
-      replaceChannelNotes(pattern.id, channel.id, data.notes);
-      setLastSummary(data.summary || `${data.notes.length} notas inseridas em ${channel.name}.`);
+      const notes = Array.isArray(result.data.notes) ? result.data.notes : [];
+      replaceChannelNotes(pattern.id, channel.id, notes as Parameters<typeof replaceChannelNotes>[2]);
+      setLastSummary(
+        typeof result.data.summary === 'string'
+          ? result.data.summary
+          : `${notes.length} notas inseridas em ${channel.name}.`
+      );
       setActiveView('pianoroll');
       setToast(`Notas inseridas em ${channel.name}!`, 'success');
     } catch {
@@ -449,22 +492,23 @@ export const AiStudioDrawer: React.FC<AiStudioDrawerProps> = ({ engineRef }) => 
           type: musicType,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setErrorMsg(data.error || 'Falha ao gerar áudio com Lyria.');
+      const result = await parseApiResponse(res);
+      if (!result.ok) {
+        setErrorMsg(result.error || 'Falha ao gerar áudio com Lyria.');
         return;
       }
+      const data = result.data;
       const asset: AudioAsset = {
-        id: data.id,
-        name: data.name,
+        id: String(data.id ?? makeId('lyria')),
+        name: String(data.name ?? 'Loop IA.mp3'),
         source: 'gemini_ai',
-        url: data.url,
-        storagePath: data.storagePath,
-        mimeType: data.mimeType,
-        durationSec: data.durationSec,
-        bpm: data.bpm,
-        promptUsed: data.promptUsed,
-        createdAt: data.createdAt,
+        url: typeof data.url === 'string' ? data.url : undefined,
+        storagePath: typeof data.storagePath === 'string' ? data.storagePath : undefined,
+        mimeType: String(data.mimeType ?? 'audio/mpeg'),
+        durationSec: Number(data.durationSec) || 30,
+        bpm: Number(data.bpm) || project.bpm,
+        promptUsed: typeof data.promptUsed === 'string' ? data.promptUsed : musicPrompt.trim(),
+        createdAt: typeof data.createdAt === 'string' ? data.createdAt : new Date().toISOString(),
       };
       addAsset(asset);
       setGeneratedAsset(asset);

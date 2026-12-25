@@ -1,35 +1,53 @@
-import 'dotenv/config';
 import express, { type Express, type Request, type Response, type NextFunction } from 'express';
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
-// Shared Gemini client for standard text / structured JSON (compose-notes)
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'forja-studio' } },
-});
+let cachedAi: GoogleGenAI | null = null;
+let cachedMediaBetaAi: GoogleGenAI | null = null;
+let cachedSupabaseAdmin: SupabaseClient | null = null;
 
-// Dedicated v1beta client with 300s timeout for Lyria music generation
-const mediaBetaAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: { timeout: 300_000, headers: { 'User-Agent': 'forja-studio' } },
-});
+function getAiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+  if (!cachedAi) {
+    cachedAi = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'forja-studio' } },
+    });
+  }
+  return cachedAi;
+}
 
-const supabaseUrl =
-  process.env.SUPABASE_URL ||
-  process.env.NEXT_PUBLIC_SUPABASE_URL ||
-  process.env.VITE_PUBLIC_SUPABASE_URL ||
-  process.env.VITE_SUPABASE_URL ||
-  '';
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-const supabaseAdmin =
-  supabaseUrl && supabaseServiceKey
-    ? createClient(supabaseUrl, supabaseServiceKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      })
-    : null;
+function getMediaBetaAiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+  if (!cachedMediaBetaAi) {
+    cachedMediaBetaAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { timeout: 300_000, headers: { 'User-Agent': 'forja-studio' } },
+    });
+  }
+  return cachedMediaBetaAi;
+}
+
+function getSupabaseAdmin(): SupabaseClient | null {
+  const supabaseUrl =
+    process.env.SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    process.env.VITE_PUBLIC_SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    '';
+  const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  if (!supabaseUrl || !supabaseServiceKey) return null;
+  if (!cachedSupabaseAdmin) {
+    cachedSupabaseAdmin = createClient(supabaseUrl, supabaseServiceKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+  }
+  return cachedSupabaseAdmin;
+}
 
 const isVercel = Boolean(process.env.VERCEL);
 
@@ -81,6 +99,7 @@ function getBearerToken(req: Request): string | null {
 }
 
 async function resolveSupabaseUserId(req: Request): Promise<string | null> {
+  const supabaseAdmin = getSupabaseAdmin();
   if (!supabaseAdmin) return null;
   const token = getBearerToken(req);
   if (!token) return null;
@@ -135,7 +154,7 @@ export function createApiApp(): Express {
   app.get('/api/status', (_req: Request, res: Response) => {
     res.json({
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-      supabaseServerConfigured: Boolean(supabaseAdmin),
+      supabaseServerConfigured: Boolean(getSupabaseAdmin()),
       runtime: isVercel ? 'vercel' : 'node',
     });
   });
@@ -162,6 +181,7 @@ export function createApiApp(): Express {
 
   // Generate private signed URL for user's own Supabase Storage path
   app.post('/api/supabase/signed-url', async (req: Request, res: Response) => {
+    const supabaseAdmin = getSupabaseAdmin();
     if (!supabaseAdmin) {
       res.status(503).json({ error: 'Supabase Storage não configurado no servidor.' });
       return;
@@ -188,7 +208,8 @@ export function createApiApp(): Express {
 
   // AI Composition Assistant -> structured MIDI JSON for Piano Roll
   app.post('/api/ai/compose-notes', aiRateLimiter, async (req: Request, res: Response) => {
-    if (!process.env.GEMINI_API_KEY) {
+    const ai = getAiClient();
+    if (!ai) {
       res.status(503).json({
         error: 'GEMINI_API_KEY não configurada no servidor.',
       });
@@ -299,7 +320,8 @@ export function createApiApp(): Express {
 
   // AI Music / Loop Generation using Lyria (v1beta)
   app.post('/api/ai/generate-music', aiRateLimiter, async (req: Request, res: Response) => {
-    if (!process.env.GEMINI_API_KEY) {
+    const mediaBetaAi = getMediaBetaAiClient();
+    if (!mediaBetaAi) {
       res.status(503).json({
         error: 'GEMINI_API_KEY não configurada no servidor.',
       });
@@ -351,6 +373,7 @@ export function createApiApp(): Express {
       const durationSec = mode === 'track' ? 60 : 30;
 
       // Upload directly to Supabase Storage if authenticated and configured
+      const supabaseAdmin = getSupabaseAdmin();
       const userId = await resolveSupabaseUserId(req);
       let signedUrl: string | undefined;
       let storagePath: string | undefined;
@@ -421,7 +444,8 @@ export function createApiApp(): Express {
 
   // AI Agent Multi-turn Chat -> natural Portuguese reply + optional structured DAW action
   app.post('/api/ai/agent-chat', aiRateLimiter, async (req: Request, res: Response) => {
-    if (!process.env.GEMINI_API_KEY) {
+    const ai = getAiClient();
+    if (!ai) {
       res.status(503).json({
         error: 'GEMINI_API_KEY não configurada no servidor.',
       });
@@ -510,7 +534,7 @@ export function createApiApp(): Express {
         model: 'gemini-helium',
         input: inputPrompt,
         system_instruction: systemInstruction,
-        generation_config: { thinking_level: 'low' },
+        generation_config: { thinking_level: 'minimal' },
         store: false,
         response_format: {
           type: 'text',
@@ -636,6 +660,12 @@ export function createApiApp(): Express {
       const mapped = extractGeminiError(err);
       res.status(mapped.status).json({ error: mapped.message });
     }
+  });
+
+  // JSON fallback error handler so /api/* never crashes with opaque plain text/HTML
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const message = err instanceof Error ? err.message : 'Erro interno no servidor da API.';
+    res.status(500).json({ error: message.slice(0, 260) });
   });
 
   return app;
