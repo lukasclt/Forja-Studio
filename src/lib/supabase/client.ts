@@ -3,9 +3,15 @@ import type { AudioAsset, ProjectState, SavedProjectSummary } from '../../types/
 
 const LOCAL_PROJECTS_KEY = 'forja_studio_projects_v1';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
+const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL ||
+  import.meta.env.VITE_PUBLIC_SUPABASE_URL ||
+  import.meta.env.NEXT_PUBLIC_SUPABASE_URL) as string | undefined;
 const supabaseKey = (import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-  import.meta.env.VITE_SUPABASE_ANON_KEY) as string | undefined;
+  import.meta.env.VITE_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+  import.meta.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+  import.meta.env.VITE_SUPABASE_ANON_KEY ||
+  import.meta.env.VITE_PUBLIC_SUPABASE_ANON_KEY ||
+  import.meta.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) as string | undefined;
 
 let cachedClient: SupabaseClient | null = null;
 
